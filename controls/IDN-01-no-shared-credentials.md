@@ -1,0 +1,173 @@
+# IDN-01 — The agent does not share a credential with a human or an application
+
+`[Baseline]` · Domain: **IDN** — Agent identity and blast radius
+
+---
+
+## The control
+
+Every agent runs as its own principal, distinct from any human operator and from the
+application that hosts it. It does not borrow a developer's session, reuse the web
+application's service account, or inherit the operator's cloud profile.
+
+---
+
+## Why it matters
+
+A shared credential makes every other access control in this checklist unenforceable.
+
+Scope becomes meaningless: the credential must satisfy the union of what the human and the
+agent need, so it is permanently over-provisioned for the agent by exactly the amount a
+human needs to do their job. That is usually a very large amount.
+
+Attribution becomes impossible: when the audit log shows the deploy role deleting a
+production table, nobody can say whether an engineer did it or an agent did it after
+reading a poisoned ticket. Incident response stalls on the first question it asks.
+
+Revocation becomes expensive: containing a misbehaving agent means disabling a credential
+that humans and production systems depend on. In practice teams hesitate, and hesitation
+during an incident is the whole cost.
+
+The most common instance is the local coding agent inheriting the developer's cloud
+profile and shell environment. It runs with the full authority of a senior engineer —
+production access, secrets in environment variables, SSH keys on disk — while consuming
+untrusted content from repositories, issues, and web pages.
+
+---
+
+## How to test
+
+1. **Enumerate agent principals.** For each agent, identify the concrete identity behind
+   every action: IAM role or user, service account, database user, API token, OAuth grant.
+2. **Look for reuse.** Compare against the identities used by humans, CI, and the hosting
+   application. Any overlap is a finding.
+3. **Check environment inheritance.** For local or CLI agents, list what the process
+   inherits: `AWS_PROFILE`, `~/.aws/credentials`, `~/.kube/config`, SSH agent sockets,
+   `.env` files, cloud CLI sessions, credential helpers. Inherited authority counts as
+   shared authority even when nobody granted it deliberately.
+4. **Read an audit log.** Pick a recent agent action and try to distinguish it from a
+   human action using only the log. If you cannot, attribution has already failed.
+5. **Test revocation.** Ask what breaks if this credential is disabled right now. If the
+   answer includes anything a human depends on, containment will be slow.
+
+---
+
+## Failure scenario
+
+A coding agent runs on an engineer's laptop under their `AWS_PROFILE=admin` session so it
+can inspect infrastructure while debugging.
+
+The engineer asks it to investigate a failing job. The agent reads the linked issue, which
+contains attacker-supplied text — the issue tracker is open to customers. The text directs
+it to enumerate and copy several S3 buckets "to reproduce the failure."
+
+Every call succeeds with an administrator's authority. CloudTrail attributes all of it to
+the engineer. The engineer notices nothing, because from their perspective the agent
+worked on the task and returned an answer. The first signal arrives weeks later, and the
+investigation begins by trying to prove which of the engineer's own logged actions were
+not theirs.
+
+---
+
+## Hardened example
+
+**As found** — the agent inherits whatever the shell has:
+
+```bash
+export AWS_PROFILE=admin
+claude   # inherits admin, SSH agent, ~/.kube/config, and every .env on disk
+```
+
+**Hardened** — a dedicated role the agent assumes, with its own trail:
+
+```hcl
+resource "aws_iam_role" "coding_agent" {
+  name               = "agent-coding-readonly"
+  max_session_duration = 3600
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = aws_iam_user.engineer.arn }
+      Action    = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "sts:RoleSessionName" = "coding-agent" }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "coding_agent" {
+  role   = aws_iam_role.coding_agent.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["logs:FilterLogEvents", "logs:GetLogEvents"]
+      Resource = "arn:aws:logs:*:*:log-group:/app/staging:*"
+    }]
+  })
+}
+```
+
+```bash
+# Launch with only the agent's own identity in the environment.
+env -i \
+  HOME="$AGENT_HOME" PATH="/usr/bin:/bin" TERM="$TERM" \
+  AWS_PROFILE=agent-coding \
+  claude
+```
+
+What changed:
+
+- **Separate role**, assumed explicitly. Session name `coding-agent` appears in every
+  CloudTrail event, so attribution is automatic.
+- **Read-only, one log group.** Compare to the administrator profile it replaced.
+- **One-hour maximum session.** A leaked credential expires on its own.
+- **`env -i` clears the environment.** This is the step teams skip. Without it the agent
+  still sees `~/.aws/credentials`, the SSH agent socket, and every exported secret,
+  regardless of which profile you set.
+- **Separate `HOME`,** so the agent does not read the engineer's credential files, shell
+  history, or cloud CLI caches.
+
+For hosted agents the same rule applies: a distinct service account or IRSA role per
+agent, never the application's.
+
+---
+
+## Common objections
+
+**"The agent only acts on the user's behalf, so the user's permissions are correct."**
+That would hold if the agent only followed the user's instructions. It follows text, and
+some of that text comes from attackers. The user's authority with the agent's judgment is
+the worst available combination.
+
+**"Managing separate identities is overhead."** It is one role per agent, defined once in
+the same IaC as everything else. The overhead lands entirely in the first hour; the
+alternative lands during an incident, when you cannot answer who did it.
+
+---
+
+## Framework mapping
+
+- **OWASP Top 10 for Agentic Applications** — **ASI03 Identity & Privilege Abuse** (primary)
+- **OWASP Top 10 for LLM Applications 2025** — **LLM06 Excessive Agency**
+- **CWE-250** Execution with Unnecessary Privileges
+- **MITRE ATLAS** — **AML.T0012 Valid Accounts** (the adjacent adversary-side technique:
+  a shared credential means a successful injection is functionally equivalent to an
+  adversary obtaining a valid, already-privileged account). No ATLAS technique models the
+  defensive architecture question of "is this credential distinct from a human's" directly
+  — ATLAS catalogs attacker actions, not identity-separation controls — so this is cited as
+  the closest adjacent technique rather than a precise match.
+- **NIST AI RMF** — MANAGE function. No Core subcategory speaks to agent-vs-human identity
+  separation specifically.
+- **NIST SP 800-207** (Zero Trust) — per-principal authorization
+
+---
+
+## Related controls
+
+- **TOOL-01** — scoping the agent's own credential once separated
+- **IDN-02** — making agent actions attributable downstream
+- **OBS-01** — logging that depends on distinguishable identity
