@@ -41,9 +41,10 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 The tests need Python 3 with the `pydantic` and `PyYAML` packages (pydantic validates
-the INP-02 schema; PyYAML parses the DAT-01 policy). They use only fictional data and
-reserved example domains, and make no network calls; the npm supply-chain test runs `npm`
-against a temporary local package with `--offline`.
+the INP-01 and INP-02 schemas; PyYAML parses the DAT-01, DAT-02, OBS-02, and SUP-01
+configuration). They use only fictional data and reserved example domains, and make no
+network calls; the npm supply-chain test runs `npm` against a temporary local package
+with `--offline`.
 
 ---
 

@@ -138,13 +138,34 @@ model_provider:
 ```
 
 ```python
-ALLOWED_CLASSES = set(config["allowed_data_classes"])
+import re
 
-def call_model(payload: str, data_class: str) -> str:
+provider = config["model_provider"]
+ALLOWED_CLASSES = set(provider["allowed_data_classes"])
+PHI_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b|\bpatient\b", re.IGNORECASE)
+PII_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.\w+\b|\b\d{3}-\d{3}-\d{4}\b")
+
+def classify_payload(payload: str) -> str:
+    # Simple server-side classifier for illustration, not a full DLP product.
+    if PHI_PATTERN.search(payload):
+        return "phi"
+    if PII_PATTERN.search(payload):
+        return "pii_general"
+    return "internal"
+
+def call_model(payload: str, session) -> str:
+    # The class comes from the authenticated server-side session, never from
+    # model or tool arguments.
+    data_class = session.data_class
     if data_class not in ALLOWED_CLASSES:
         raise PermissionError(
             f"data class '{data_class}' is not covered by contract_ref "
-            f"{config['contract_ref']}; route through the BAA-covered endpoint instead"
+            f"{provider['contract_ref']}; route through the BAA-covered endpoint instead"
+        )
+    detected = classify_payload(payload)
+    if detected != data_class:
+        raise PermissionError(
+            f"payload classified as '{detected}' does not match session class '{data_class}'"
         )
     return client.messages.create(model=MODEL, messages=[{"role": "user", "content": payload}])
 ```
@@ -156,10 +177,13 @@ What changed, and why each part earns its place:
   Anyone auditing secrets can tell which contract governs the traffic without asking.
 - `contract_ref` ties the config to an actual signed document, so "what terms apply here"
   is answerable by pulling a file, not by re-deriving it from memory or a sales call.
-- `allowed_data_classes` is enforced in code, not just documented. The classifier that
-  tags patient messages as PHI has somewhere concrete to send that signal, and the call
-  fails loudly instead of silently going out under the wrong agreement — this is the line
-  that would have stopped the failure scenario above.
+- `allowed_data_classes` is enforced in code, not just documented, and the class is
+  taken from the authenticated server-side session rather than from a model or tool
+  argument. The payload is re-checked server-side against a simple classifier (a regex
+  illustration, not a full DLP product) and rejected when its detected class differs from
+  the session class, so a caller cannot choose an allowed label to bypass the guard. The
+  call fails loudly instead of silently going out under the wrong agreement, which is the
+  line that would have stopped the failure scenario above.
 - `zero_data_retention` and `training_opt_out` are recorded as verified facts about the
   contract, not settings the code merely hopes are true — the verification (step 4–6 in
   the test procedure) is what populates these fields, on a schedule, not once at

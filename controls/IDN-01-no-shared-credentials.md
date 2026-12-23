@@ -41,10 +41,13 @@ untrusted content from repositories, issues, and web pages.
    every action: IAM role or user, service account, database user, API token, OAuth grant.
 2. **Look for reuse.** Compare against the identities used by humans, CI, and the hosting
    application. Any overlap is a finding.
-3. **Check environment inheritance.** For local or CLI agents, list what the process
-   inherits: `AWS_PROFILE`, `~/.aws/credentials`, `~/.kube/config`, SSH agent sockets,
-   `.env` files, cloud CLI sessions, credential helpers. Inherited authority counts as
-   shared authority even when nobody granted it deliberately.
+3. **Check environment and filesystem inheritance.** For local or CLI agents, list what
+   the process inherits or can read: `AWS_PROFILE`, `~/.aws/credentials`,
+   `~/.kube/config`, SSH agent sockets, `.env` files, cloud CLI sessions, credential
+   helpers, and any absolute path visible to the same OS user. Clearing the environment
+   and setting `HOME` does not isolate files; confirm an OS user or container boundary
+   denies the engineer's home and workspace secrets. Inherited authority counts as shared
+   authority even when nobody granted it deliberately.
 4. **Read an audit log.** Pick a recent agent action and try to distinguish it from a
    human action using only the log. If you cannot, attribution has already failed.
 5. **Test revocation.** Ask what breaks if this credential is disabled right now. If the
@@ -78,18 +81,44 @@ export AWS_PROFILE=admin
 claude   # inherits admin, SSH agent, ~/.kube/config, and every .env on disk
 ```
 
-**Hardened** — a dedicated role the agent assumes, with its own trail:
+**Hardened**: a dedicated role the agent assumes through a launcher, with its own
+trail:
 
 ```hcl
-resource "aws_iam_role" "coding_agent" {
-  name               = "agent-coding-readonly"
-  max_session_duration = 3600
+resource "aws_iam_role" "agent_launcher" {
+  name = "agent-launcher"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Principal = { AWS = aws_iam_user.engineer.arn }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "launcher_assume_agent" {
+  role = aws_iam_role.agent_launcher.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "sts:AssumeRole"
+      Resource = aws_iam_role.coding_agent.arn
+    }]
+  })
+}
+
+resource "aws_iam_role" "coding_agent" {
+  name                 = "agent-coding-readonly"
+  max_session_duration = 3600
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = aws_iam_role.agent_launcher.arn }
       Action    = "sts:AssumeRole"
       Condition = {
         StringEquals = { "sts:RoleSessionName" = "coding-agent" }
@@ -99,37 +128,68 @@ resource "aws_iam_role" "coding_agent" {
 }
 
 resource "aws_iam_role_policy" "coding_agent" {
-  role   = aws_iam_role.coding_agent.id
+  role = aws_iam_role.coding_agent.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
       Action   = ["logs:FilterLogEvents", "logs:GetLogEvents"]
-      Resource = "arn:aws:logs:*:*:log-group:/app/staging:*"
+      Resource = "arn:aws:logs:us-east-1:123456789012:log-group:/app/staging:*"
     }]
   })
 }
 ```
 
 ```bash
-# Launch with only the agent's own identity in the environment.
-env -i \
-  HOME="$AGENT_HOME" PATH="/usr/bin:/bin" TERM="$TERM" \
-  AWS_PROFILE=agent-coding \
-  claude
+# Trusted launcher, outside the agent container, assumes the role and passes
+# only temporary STS credentials into a separate container.
+creds=$(aws sts assume-role \
+  --role-arn arn:aws:iam::123456789012:role/agent-coding-readonly \
+  --role-session-name coding-agent \
+  --duration-seconds 3600 \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+  --output text)
+set -- $creds
+
+docker run --rm -it \
+  --user 10001:10001 \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --mount type=bind,src="$AGENT_WORKSPACE",dst=/workspace \
+  --env AWS_ACCESS_KEY_ID="$1" \
+  --env AWS_SECRET_ACCESS_KEY="$2" \
+  --env AWS_SESSION_TOKEN="$3" \
+  --env AWS_DEFAULT_REGION=us-east-1 \
+  -w /workspace \
+  agent-coding-sandbox:latest
 ```
 
 What changed:
 
-- **Separate role**, assumed explicitly. Session name `coding-agent` appears in every
-  CloudTrail event, so attribution is automatic.
-- **Read-only, one log group.** Compare to the administrator profile it replaced.
+- **Separate role, assumed explicitly through a launcher.** The trust policy names the
+  launcher role, not the engineer's IAM user. The launcher calls `sts:AssumeRole` and hands
+  the agent container only temporary STS credentials for the read-only role. Session name
+  `coding-agent` appears in every CloudTrail event, so attribution is automatic.
+- **Read-only, one log group.** The log resource is pinned to the account, region, and log
+  group prefix instead of wildcards. Compare to the administrator profile it replaced.
 - **One-hour maximum session.** A leaked credential expires on its own.
-- **`env -i` clears the environment.** This is the step teams skip. Without it the agent
-  still sees `~/.aws/credentials`, the SSH agent socket, and every exported secret,
-  regardless of which profile you set.
-- **Separate `HOME`,** so the agent does not read the engineer's credential files, shell
-  history, or cloud CLI caches.
+- **`env -i` and a new `HOME` do not isolate files.** A same-UID process can still read
+  `/home/engineer/.aws/credentials` or a `.env` file by absolute path, no matter what the
+  environment variables say. The agent must run as a separate OS user or in a container
+  whose filesystem view mounts only the intended workspace. Do not mount the host home,
+  SSH agent socket, Docker socket, or any credential file. Keep `.env` and credential
+  files out of the mounted workspace, and set the engineer's home directory to mode `0700`
+  as defense in depth.
+- **The agent environment never holds the engineer's long-lived keys.** In this example
+  the trusted launcher may use the engineer's identity, but that identity stops at the
+  launcher boundary; the container receives only the role's temporary credentials. For
+  hosted or CI agents, use a dedicated workload identity or service account instead of an
+  engineer user, and never the application's role.
+- **The example does not cover a compromised container runtime or a shared kernel escape.**
+  It relies on container mount and user separation plus the role's read-only permissions;
+  on a host without a container runtime, use a dedicated OS user with permissions that
+  deny the engineer's home and workspace secrets.
 
 For hosted agents the same rule applies: a distinct service account or IRSA role per
 agent, never the application's.

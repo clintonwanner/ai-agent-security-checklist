@@ -80,7 +80,8 @@ responder to dismiss the next one too.
    an off-hour, call a tool far more times than the baseline allows, request a volume of
    data well outside the norm, trigger repeated `HIL-01` denials, and submit content
    through an `INP-01`-classified channel that sets `injection_suspected`. Confirm each
-   produces a real alert to a real destination, not just a log line.
+   produces a real alert to a real destination, not just a log line. Start a new session
+   as the same user and confirm the user and tenant aggregate counters still apply.
 4. **Check ownership.** For each alert type, find the named person or rotation
    responsible for responding, and the expected response time. An alert with no owner is
    decoration.
@@ -148,6 +149,31 @@ rules:
     severity: high
     notify: [oncall-security]
 
+  - name: user-call-volume-spike
+    description: >
+      Cross-session volume for one authenticated user identity, so opening a new
+      session does not reset the counter.
+    signal: count(tool_calls) WHERE user_id = $user GROUP BY user_id
+    window: 1h
+    threshold: 600
+    severity: high
+    notify: [oncall-security]
+
+  - name: tenant-daily-volume-spike
+    description: Aggregate volume for a tenant across all sessions and users.
+    signal: count(tool_calls) WHERE tenant_id = $tenant GROUP BY tenant_id
+    window: 24h
+    threshold: 5000
+    severity: high
+    notify: [oncall-security]
+
+  - name: global-hourly-volume-spike
+    description: Global ceiling across every tenant.
+    signal: count(tool_calls) WHERE ts > now() - interval '1 hour'
+    threshold: 20000
+    severity: high
+    notify: [oncall-security]
+
   - name: off-hours-activity
     description: Agent activity outside its defined operating window.
     signal: tool_calls WHERE hour(ts) NOT BETWEEN 07:00 AND 20:00 (org tz)
@@ -173,7 +199,7 @@ rules:
     notify: [oncall-security]
 
   - name: injection-suspected-flag
-    signal: tool_calls WHERE metadata.injection_suspected = true
+    signal: ingestion_events WHERE injection_suspected = true
     threshold: 1
     severity: high
     notify: [oncall-security, on-call-eng]
@@ -189,21 +215,35 @@ def evaluate_session_volume(session_id: str, window_hours: int = 1) -> None:
             detail=f"{count} calls in {window_hours}h, threshold {SESSION_VOLUME_THRESHOLD}",
             severity="high",
         )
+
+def evaluate_user_volume(user_id: str, window_hours: int = 1) -> None:
+    count = count_user_tool_calls(user_id, since=hours_ago(window_hours))
+    if count > USER_VOLUME_THRESHOLD:
+        raise_alert(
+            rule="user-call-volume-spike",
+            user_id=user_id,
+            detail=f"{count} calls in {window_hours}h, threshold {USER_VOLUME_THRESHOLD}",
+            severity="high",
+        )
 ```
 
 What changed, and why each part earns its place:
 
-- **Session-scoped, not aggregate.** The failure scenario's spike was invisible in a
-  weekly total and would have tripped the session-scoped rule in minutes. Aggregates hide
-  exactly the concentrated bursts that matter.
+- **Session-scoped volume rules catch bursts, and aggregate rules close the reset gap.**
+  The failure scenario's spike was invisible in a weekly total and would have tripped the
+  session-scoped rule in minutes. But session-scoped counters reset when an attacker opens
+  a new session, so the user (authenticated identity), tenant, and global rules keep
+  counting across sessions. Tune the illustrative thresholds to real baselines.
 - **Explicit thresholds a human chose and can explain**, not a learned model's score.
   Every rule here is a one-sentence justification away from being defensible to an
   auditor or a skeptical teammate.
 - **`unexpected-tool-sequence`** encodes the expected-order knowledge a rules-based
   approach can hold onto but a generic anomaly model would need enormous data to learn on
   its own.
-- **`injection-suspected-flag`** wires directly into INP-01's classification output. A
-  flag that goes nowhere is not a control; this is the step that makes it one.
+- **`injection-suspected-flag` reads `ingestion_events` written by INP-01's parsed
+  structured output.** A flag that goes nowhere is not a control; this is the step that
+  makes it one. The model's flag is weak because attacker-controlled text can suppress it,
+  so treat it as one detection signal rather than a boundary or proof.
 - **`exceptions` list, explicit and reviewed.** Off-hours batch agents are real and
   legitimate; naming them explicitly avoids the tempting shortcut of loosening the whole
   rule to accommodate one case, which is how thresholds erode into uselessness.

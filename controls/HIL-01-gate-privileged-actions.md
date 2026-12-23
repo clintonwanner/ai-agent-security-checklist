@@ -127,32 +127,73 @@ resource "github_branch_protection" "main" {
 And in the tool layer, for agents acting outside CI:
 
 ```python
+import copy
+import hashlib
+import json
+import time
+
 REQUIRES_APPROVAL = {"apply_terraform", "rotate_credentials", "send_customer_email"}
+AUTHORIZED_APPROVERS = frozenset({"ops-lead", "sec-reviewer"})
+APPROVAL_TTL_SECONDS = 300
+USED_APPROVALS = set()  # production: shared atomic store, see note below
 
-async def execute(tool: str, args: dict, ctx: Context):
-    if tool in REQUIRES_APPROVAL:
-        req = await approvals.create(
-            tool=tool,
-            args=args,
-            agent_session=ctx.session_id,
-            preview=render_preview(tool, args),   # see HIL-02
-        )
-        decision = await approvals.wait(req.id, timeout=APPROVAL_TIMEOUT)
-        if decision.status != "approved":
-            raise ToolError("not approved")
-        if decision.approver_id == ctx.agent_identity_id:
-            raise ToolError("self-approval rejected")
+def _args_hash(args: dict) -> str:
+    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
-    return await TOOLS[tool](**args)
+async def execute(tool: str, args: dict, ctx):
+    if tool not in REQUIRES_APPROVAL:
+        return await TOOLS[tool](**args)
+
+    # Freeze the arguments the approver sees and the call will run.
+    frozen_args = copy.deepcopy(args)
+    args_hash = _args_hash(frozen_args)
+    req = await approvals.create(
+        tool=tool,
+        args_hash=args_hash,
+        args_preview=copy.deepcopy(frozen_args),
+        agent_session=ctx.session_id,
+        preview=render_preview(tool, copy.deepcopy(frozen_args)),   # see HIL-02
+        expires_at=time.time() + APPROVAL_TTL_SECONDS,
+    )
+
+    decision = await approvals.wait(req.id, timeout=APPROVAL_TTL_SECONDS)
+    now = time.time()
+    if decision is None or decision.status != "approved":
+        raise ToolError("not approved")
+    if (decision.request_id != req.id or decision.tool != tool
+            or decision.args_hash != args_hash):
+        raise ToolError("approval does not match request")
+    approver = getattr(decision, "approver_id", None)
+    if (not isinstance(approver, str) or not approver
+            or approver not in AUTHORIZED_APPROVERS
+            or approver == ctx.agent_identity_id):
+        raise ToolError("approver not permitted")
+    if now >= req.expires_at or now >= decision.expires_at:
+        raise ToolError("approval expired")
+    if _args_hash(frozen_args) != args_hash:
+        raise ToolError("frozen arguments changed")
+    # Single-use check immediately before dispatch (shared atomic store in production).
+    if req.id in USED_APPROVALS:
+        raise ToolError("approval already used")
+    USED_APPROVALS.add(req.id)
+
+    return await TOOLS[tool](**frozen_args)
 ```
 
 What matters here:
 
 - **The check is in `execute`,** before dispatch. The agent cannot route around it.
-- **Approval is tied to the specific arguments,** so an approved action cannot be replayed
-  with different ones.
-- **Self-approval is rejected explicitly.**
-- **Timeout fails closed.** An expired request is a denial, not a default-allow.
+- **Arguments are frozen before approval and bound to the decision.** The approval request
+  carries its ID, tool name, and canonical argument hash; the decision is accepted only if
+  all three match. Dispatch runs the frozen copy, so mutating the caller's dictionary while
+  approval is pending cannot change what executes.
+- **Missing, unknown, and self approvers are refused.** The approver must be non-empty, in
+  the authorized approver list, and different from the agent's own identity.
+- **Expiry and single use are checked immediately before dispatch.** An approved decision
+  past its expiry is denied, and a request ID can be redeemed once. This minimal example
+  keeps used request IDs in memory; production needs a shared atomic store covering both
+  redemption and dispatch so two workers cannot both run the same approval.
 
 ---
 
