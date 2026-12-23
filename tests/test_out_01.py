@@ -1,4 +1,3 @@
-import subprocess
 import unittest
 from types import SimpleNamespace
 
@@ -24,6 +23,7 @@ class FakeSlack:
 class TestOut01(unittest.TestCase):
     def setUp(self):
         md = read_control("OUT-01-output-handling.md")
+        self.md = md
         block = find_block(md, "python", "def post_summary")
         self.llm = FakeLLM()
         self.slack = FakeSlack()
@@ -79,6 +79,31 @@ class TestOut01(unittest.TestCase):
         self.assertIn("https://docs.internal.example.com/guide", call["text"])
         self.assertNotIn("attacker.example", call["text"])
         self.assertIs(call["mrkdwn"], False)
+
+    def test_extended_link_forms_from_report_are_removed(self):
+        cases = [
+            ("mailto:user@attacker.example", "attacker.example"),
+            ("javascript:alert(1)", "javascript:"),
+            ("data:text/html,<script>alert(1)</script>", "alert(1)"),
+            ("attacker.xn--p1ai/x", "xn--p1ai"),
+            ("user@attacker.example", "attacker.example"),
+        ]
+        for payload, marker in cases:
+            with self.subTest(payload=payload):
+                self.llm.summary = payload
+                self.post_summary("fictional ticket")
+                call = self.slack.calls[-1]
+                self.assertNotIn(marker, call["text"])
+                self.assertIn("[link removed]", call["text"])
+                self.assertIs(call["mrkdwn"], False)
+                self.assertIs(call["unfurl_links"], False)
+                self.assertIs(call["unfurl_media"], False)
+
+    def test_doc_does_not_overclaim_filter(self):
+        self.assertNotIn("All untrusted URLs are removed", self.md)
+        self.assertNotIn("Removing every URL not on", self.md)
+        self.assertIn("main protection", self.md)
+        self.assertIn("heuristic", self.md.lower())
 
     def test_fetch_attachment_validates_name_and_uses_argv(self):
         self.fetch_attachment("report.pdf")

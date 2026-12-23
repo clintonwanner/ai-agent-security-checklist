@@ -24,18 +24,22 @@ be incomplete, truncated by a context window, or, if the agent was compromised, 
 unreliable narrator of its own actions.
 
 The specific fields matter because each answers a different question an investigator
-will ask. The tool name and full arguments answer *what was attempted* — and "full" is
-load-bearing: a summarized or truncated argument list hides exactly the crafted string
-that mattered, like an injected instruction embedded in a filename or a SQL fragment
-built from untrusted input. The result summary answers *what happened*, which is not
-always inferable from the call — a call can succeed at the API level while returning
+will ask. The tool name and argument fields answer *what was attempted*. A blanket summary or
+truncation hides exactly the crafted string that mattered, like an injected instruction
+embedded in a filename or a SQL fragment built from untrusted input, so each tool should
+name the specific fields that are safe to log verbatim and record a marker or HMAC for
+the rest rather than dropping arguments wholesale. The result summary answers *what
+happened*, which is not always inferable from the call: a call can succeed at the API
+level while returning
 data the agent should not have received. The identity and session ID answer *who and
 which run* (see IDN-02), without which every other field is an anonymous action. The
 timestamp orders events across tools and services that otherwise have no shared clock.
-The model's stated reasoning, where the platform exposes it, answers *why* — it is the
-only field that reconstructs intent rather than effect, and it is often what turns "the
-agent read this file" into "the agent read this file because a prior tool result told it
-to," which is the signature of prompt injection.
+The model's stated reasoning, where the platform exposes it, can answer *why*. It is
+often what turns "the agent read this file" into "the agent read this file because a
+prior tool result told it to," which is the signature of prompt injection. It is also
+free text that can repeat secrets, tool output, or attacker-supplied instructions, so it
+does not belong in this log verbatim; record its length or a keyed HMAC, and keep the raw
+text, if retained at all, in a separate tightly access-controlled store.
 
 Retention is not a checkbox. Incidents are rarely noticed the day they happen — the
 support agent's overreach, the coding agent's bad commit, the RAG pipeline that leaked a
@@ -67,13 +71,15 @@ value.
 
 1. **Trigger one call per registered tool** in a non-production environment and locate
    the resulting log entry.
-2. **Check for all required fields**: tool name, full arguments (or an explicit, reviewed
-   redaction of specific sensitive fields — not a blanket summary), a result summary,
-   agent identity, session/correlation ID, and timestamp. Note which are present, which
-   are missing, and which are silently truncated.
-3. **Check for reasoning capture**, if the platform exposes it (e.g., a chain-of-thought
-   or planning field before tool selection). Confirm it reaches the log, not just the
-   agent's live context.
+2. **Check for all required fields**: tool name, argument detail (an explicit, reviewed
+   per-tool allowlist of safe fields logged verbatim, with other fields and key names
+   replaced by markers or HMACs, not a blanket summary), a result summary, agent
+   identity, session/correlation ID, and timestamp. Note which are present, which are
+   missing, and which are silently truncated.
+3. **Check reasoning handling**, if the platform exposes reasoning (e.g., a chain-of-thought
+   or planning field before tool selection). Confirm the log records only a bounded
+   representation such as length or a keyed HMAC, never raw free text that may echo
+   secrets or attacker-supplied instructions.
 4. **Verify retention** against a real number: pull the oldest entry currently in the
    store and confirm the gap between it and now meets or exceeds the organization's
    defined investigation window (30/90/365 days — whatever was actually decided, not
@@ -124,8 +130,8 @@ def log_tool_call(tool_name, status):
     logger.info(f"{tool_name} {status}")
 ```
 
-**Hardened** — structured, redacted by field with a keyed HMAC, sent to a store the agent
-cannot write to:
+**Hardened**: structured, with an allowlist of safe fields per tool and a keyed HMAC for
+everything else, sent to a store the agent cannot write to:
 
 ```python
 import hashlib
@@ -135,40 +141,65 @@ import os
 import time
 import boto3
 
-SENSITIVE_ARG_KEYS = {"api_key", "password", "ssn", "credit_card"}
+# Only these scalar argument fields are logged verbatim, per tool. Every other
+# key name and value, including nested structures, becomes a keyed HMAC.
+SAFE_ARG_FIELDS = {
+    "run_query": frozenset({"limit"}),
+    "read_ticket": frozenset({"ticket_id"}),
+}
+SAFE_STATUSES = frozenset({"success", "error", "denied"})
 # Loaded by the log-writer process from a secret manager/KMS outside the log
 # store and outside the agent's runtime. Never store this key in the logs.
 REDACTION_KEY = os.environ["LOG_REDACTION_KEY"].encode()
 firehose = boto3.client("firehose")  # agent's own IAM role has no access to this stream
 
-def _redact_value(value) -> str:
-    digest = hmac.new(REDACTION_KEY, str(value).encode(), hashlib.sha256).hexdigest()[:16]
-    return f"<redacted:hmac-sha256:{digest}>"
+def _digest(value) -> str:
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, sort_keys=True)
+        except TypeError:
+            value = repr(value)
+    return hmac.new(REDACTION_KEY, value.encode(), hashlib.sha256).hexdigest()[:16]
 
-def redact(value, key=None):
-    """Recursively keep shape for investigation; replace sensitive keys with
-    a keyed HMAC marker instead of the value. Nested dicts and lists are handled."""
-    if key is not None and str(key).lower() in SENSITIVE_ARG_KEYS:
-        return _redact_value(value)
-    if isinstance(value, dict):
-        return {k: redact(v, k) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact(v) for v in value]
-    return value
+def _redacted(value) -> str:
+    return f"<redacted:hmac-sha256:{_digest(value)}>"
+
+def redact_args(tool_name, args):
+    if not isinstance(args, dict):
+        return {"value": _redacted(args)}
+    safe = SAFE_ARG_FIELDS.get(tool_name, frozenset())
+    out = {}
+    for key, value in args.items():
+        if isinstance(key, str) and key in safe and isinstance(value, (str, int, float, bool)):
+            out[key] = value
+        else:
+            out[f"<redacted-key:{_digest(str(key))}>"] = _redacted(value)
+    return out
 
 def log_tool_call(tool_name, args, result, agent_id, session_id, reasoning=None):
+    status = getattr(result, "status", None)
+    safe_status = isinstance(status, str) and status in SAFE_STATUSES
+    row_count = getattr(result, "row_count", None)
+    if not (isinstance(row_count, int) and not isinstance(row_count, bool)):
+        row_count = None if row_count is None else _redacted(row_count)
+    summary = {
+        "status": status if safe_status else _redacted(status),
+        "row_count": row_count,
+        "bytes": len(result.raw) if hasattr(result, "raw") else None,
+    }
+    exc = getattr(result, "exception", None)
+    if exc is not None:
+        summary["exception"] = {"len": len(str(exc)), "hmac": _redacted(str(exc))}
     entry = {
         "ts": time.time(),
         "agent_id": agent_id,
         "session_id": session_id,
         "tool": tool_name,
-        "args": redact(args),
-        "result_summary": {
-            "status": result.status,
-            "row_count": getattr(result, "row_count", None),
-            "bytes": len(result.raw) if hasattr(result, "raw") else None,
+        "args": redact_args(tool_name, args),
+        "result_summary": summary,
+        "reasoning": None if reasoning is None else {
+            "len": len(reasoning), "hmac": _redacted(reasoning)
         },
-        "reasoning": reasoning,
     }
     # Written via the app's logging role, not the agent's own credential.
     # Firehose -> S3, bucket policy denies delete/overwrite to any principal
@@ -185,20 +216,30 @@ What changed, and why each part earns its place:
   entry attributable and correlatable (IDN-02); `result_summary` captures shape (row
   count, byte size) even where the raw payload is not stored, which is often enough to
   spot an anomalous read.
-- **Field-level redaction, not blanket suppression, with a keyed HMAC instead of an
-  unsalted hash.** Sensitive argument keys are redacted at any nesting depth. An unsalted
+- **Per-tool allowlist with a keyed HMAC for everything else, instead of a denylist of
+  sensitive names.** Only the scalar fields named for that tool are logged verbatim. Any
+  other argument key, including a secret used as a dictionary key or a header name such as
+  `Authorization`, is replaced by a keyed HMAC marker, and so is its value; nested
+  structures are replaced as a whole. A denylist fails as soon as a credential arrives
+  under a new name, so the default is to log only what was reviewed as safe. An unsalted
   SHA-256 of an SSN or card number is not redaction: the value space is small enough to
   brute-force offline in minutes. HMAC-SHA256 with a key held outside the log store (and
-  outside the agent's runtime) still lets an investigator confirm *whether* a given secret
-  value was used by comparing markers, without the log ever holding the value or making
-  offline guessing practical. Rotate the key per retention epoch so markers cannot be
-  correlated across epochs. The tradeoff is key management: if the key leaks, low-entropy
-  values are guessable again. If equality checks are not needed, dropping sensitive values
-  entirely and logging only the key name and value type is stronger and simpler. Everything
-  else stays in full, which is what the earlier incident overcorrected away from.
-- **`reasoning` captured when available.** Optional, but if the agent platform exposes a
-  planning or rationale field, it is logged — this is the field most likely to reveal an
-  injected instruction as the cause of an odd tool call.
+  outside the agent's runtime) still lets an investigator confirm *whether* a given
+  secret value was used by comparing markers, without the log ever holding the value or
+  making offline guessing practical. Rotate the key per retention epoch so markers cannot
+  be correlated across epochs. The tradeoff is key management: if the key leaks,
+  low-entropy values are guessable again. If equality checks are not needed, a plain
+  `<redacted>` marker is stronger and simpler. Adding a new tool means naming the safe
+  fields it may log, not loosening a global list, and a free-text field that can contain
+  credentials or customer data does not belong on that list.
+- **Free-text reasoning is bounded, not stored raw.** If the agent platform exposes a
+  planning or rationale field, the log stores only its length and a keyed HMAC, which
+  keeps a correlation handle without writing attacker or model text that may contain
+  secrets. If investigators need the full text, put it in a separate, tightly
+  access-controlled store, not in this log.
+- **Result status and exception text get the same treatment.** Recognized statuses stay
+  readable; any other status string becomes an HMAC marker, and exception messages are
+  represented by length and HMAC, so error text cannot smuggle a credential into the log.
 - **Delivery via a separate role with a bucket policy that excludes the agent's own
   principal.** The agent can produce log entries; it cannot modify or delete existing
   ones. This is the integrity guarantee — without it, everything else in this file is a
@@ -220,10 +261,12 @@ runtime credential, and whether its retention matches your investigation window 
 default — many default to 14 or 30 days on free/starter tiers. A great UI over a log the
 agent can edit or that expires before anyone looks is not evidence.
 
-**"Redaction rules will miss something eventually."** True, and worth saying plainly.
-Treat the sensitive-key list as a maintained artifact, not a one-time list — review it
-whenever a new tool is added. It will not be perfect; it needs to be paired with tight
-access control on the log store itself so that a missed field is not also a public one.
+**"New tools will add fields the allowlist does not know."** That is expected, and it is
+why the default is safe: an unknown field name or value is replaced by an HMAC, not
+logged. Review the small safe-field list together with each tool definition. If an
+investigator needs more detail for one incident, use the separate tightly controlled path
+rather than widening the log by default. Even so, keep access to the log store tight so
+that any mistake in the allowlist is still contained.
 
 ---
 

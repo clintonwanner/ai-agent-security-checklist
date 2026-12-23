@@ -138,7 +138,7 @@ servers:
     type: third-party
     source: "npm:some-ticketing-mcp"
     version: "2.4.1"           # exact version, not a range
-    integrity: "sha512-..."     # must match package-lock.json for 2.4.1
+    integrity: "sha512-<sha512 of reviewed 2.4.1 tarball>"  # must match package-lock.json
     approved_by: "sec-review-2026-06-12"
     scopes_granted: ["tickets:read", "tickets:comment"]
     last_reviewed: "2026-06-12"
@@ -169,7 +169,7 @@ servers:
     "node_modules/some-ticketing-mcp": {
       "version": "2.4.1",
       "resolved": "https://registry.npmjs.org/some-ticketing-mcp/-/some-ticketing-mcp-2.4.1.tgz",
-      "integrity": "sha512-<hash recorded when 2.4.1 was reviewed>",
+      "integrity": "sha512-<sha512 of reviewed 2.4.1 tarball>",
       "bin": { "some-ticketing-mcp": "dist/server.js" }
     }
   }

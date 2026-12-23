@@ -149,11 +149,14 @@ ALLOWED_ATTACHMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}\.(pdf|png|txt)$")
 # The whole token must match. A host check on part of a token can be bypassed by
 # gluing a second URL to an allowed one.
 ALLOWED_LINK = re.compile(r"https://docs\.internal\.example\.com/[A-Za-z0-9/_.-]*")
-LOOKS_LIKE_LINK = re.compile(r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]")
+LOOKS_LIKE_LINK = re.compile(
+    r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]|@|xn--|^[a-z][a-z0-9+.-]*:"
+)
 
 def strip_untrusted_urls(text: str) -> str:
-    """Replace every whitespace-delimited token that looks like a link, unless
-    the entire token is one allowlisted URL with no query string."""
+    """Best-effort filter: replace whitespace-delimited tokens that look like a
+    link, unless the whole token is one allowlisted URL with no query string.
+    This is a simple heuristic, not a complete URL parser."""
     def replace(match: re.Match) -> str:
         token = match.group(0)
         if ALLOWED_LINK.fullmatch(token) or not LOOKS_LIKE_LINK.search(token):
@@ -164,8 +167,8 @@ def strip_untrusted_urls(text: str) -> str:
 def post_summary(ticket_body: str):
     summary = llm.summarize(ticket_body)
 
-    # Post as plain text with link previews/fetching disabled, and remove
-    # every URL not on the allowlist before it reaches the renderer.
+    # Plain text with link previews/fetching disabled is the main protection.
+    # The token filter below is a simple extra layer.
     slack_client.post_message(
         channel="#support-ops",
         text=strip_untrusted_urls(summary),
@@ -191,15 +194,18 @@ def fetch_attachment(filename: str):
 
 What changed, and why each part earns its place:
 
-- **All untrusted URLs are removed at the Slack-posting boundary, and the message is
-  posted as plain text with link unfurling off,** rather than filtering only one markdown
-  pattern. A regex that matches only `![...](http...)` leaves plain links, bare URLs,
-  angle-bracket destinations, and reference-style images live. Removing every URL not on
-  an allowlist covers those forms. The allowlist matches the whole token, because checking
-  only the first host lets `https://allowed/x](https://attacker/...)` through. The filter
-  is not the only layer: `mrkdwn=False`, `unfurl_links=False` and `unfurl_media=False` turn
-  off markdown links and automatic previews. A bare hostname with no path stays as text.
-  **This is the layer that would have stopped the failure scenario above.**
+- **The main protection is posting the summary as plain text with markdown rendering and
+  link unfurling off.** `mrkdwn=False`, `unfurl_links=False` and `unfurl_media=False`
+  turn off markdown links and automatic previews, so the renderer does not fetch a URL
+  from model output. On top of that, `strip_untrusted_urls` is a best-effort regex that
+  replaces whitespace-delimited tokens containing link forms (schemes, `www`, hostnames
+  with paths, email addresses, punycode) unless the entire token matches the allowlist.
+  It matches the whole token because checking only the first host lets
+  `https://allowed/x](https://attacker/...)` through. It is a heuristic, not a complete
+  URL parser: a scheme-free host, a bare hostname, or an obfuscated form can survive as
+  text. **The plain-text posting settings are the layer that would have stopped the
+  failure scenario above;** the filter is a simple extra layer that matters if a consumer
+  ignores those flags or copies the filter elsewhere.
 - **`subprocess.run` with an argv list and `shell=False`** replaces `os.system` with a
   format string. There is no shell to interpret metacharacters because there is no shell
   in the call at all.

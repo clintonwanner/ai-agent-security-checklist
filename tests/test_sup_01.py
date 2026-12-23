@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from helpers import fenced_blocks, read_control
 
 
@@ -199,6 +201,52 @@ class TestSup01LockfileIntegrity(unittest.TestCase):
         self.assertNotIn("npx", config_blocks[0])
         self.assertNotIn("--integrity", config_blocks[0])
         self.assertNotIn("commit", config_blocks[0])
+
+
+    def test_hardened_doc_manifest_lockfile_and_inventory_agree(self):
+        md = read_control("SUP-01-inventory-approve-mcp-servers.md")
+        hardened = md.split("**Hardened**", 1)[1]
+
+        inventory_blocks = fenced_blocks(hardened, "yaml")
+        self.assertEqual(len(inventory_blocks), 1)
+        inventory = yaml.safe_load(inventory_blocks[0])
+        servers = {s["name"]: s for s in inventory["servers"]}
+        ticketing = servers["ticketing"]
+        self.assertEqual(ticketing["source"], "npm:some-ticketing-mcp")
+        self.assertRegex(ticketing["version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(servers["internal-search"]["ref"], r"^[0-9a-f]{8,40}$")
+
+        json_blocks = [json.loads(b) for b in fenced_blocks(hardened, "json")]
+        package_blocks = [b for b in json_blocks if "dependencies" in b]
+        lock_blocks = [b for b in json_blocks if "lockfileVersion" in b]
+        self.assertEqual(len(package_blocks), 1)
+        self.assertEqual(len(lock_blocks), 1)
+        package = package_blocks[0]
+        lock = lock_blocks[0]
+
+        self.assertEqual(
+            package["dependencies"]["some-ticketing-mcp"],
+            ticketing["version"],
+        )
+        locked = lock["packages"]["node_modules/some-ticketing-mcp"]
+        self.assertEqual(locked["version"], ticketing["version"])
+        self.assertEqual(locked["integrity"], ticketing["integrity"])
+        self.assertTrue(ticketing["integrity"].startswith("sha512-"))
+        self.assertGreater(len(ticketing["integrity"]), len("sha512-") + 8)
+        self.assertNotIn("...", ticketing["integrity"])
+
+        install_blocks = [
+            b for b in fenced_blocks(hardened, "bash") if "npm ci" in b
+        ]
+        self.assertEqual(len(install_blocks), 1)
+        install_lines = [
+            line.split("#", 1)[0].strip()
+            for line in install_blocks[0].splitlines()
+        ]
+        npm_ci_lines = [line for line in install_lines if line.startswith("npm ci")]
+        self.assertEqual(len(npm_ci_lines), 1)
+        self.assertIn("--ignore-scripts", npm_ci_lines[0])
+        self.assertNotIn("latest", install_blocks[0])
 
 
 if __name__ == "__main__":

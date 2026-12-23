@@ -135,8 +135,21 @@ known, do not accept a target at all:
 import re
 from typing import Literal
 from urllib.parse import urljoin, urlparse
+import requests
 
 DOCS = {"python": "https://docs.python.org/3/", "mdn": "https://developer.mozilla.org/"}
+MAX_CHARS = 50_000
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+def _get(url: str) -> str:
+    # Refuse redirects: an allowlisted host returning a 302 to another host
+    # must not become a second, unchecked fetch.
+    resp = requests.get(url, timeout=10, allow_redirects=False)
+    if resp.status_code in REDIRECT_STATUSES:
+        raise ToolError("redirect refused")
+    if resp.status_code != 200:
+        raise ToolError("fetch failed")
+    return resp.text[:MAX_CHARS]
 
 @tool
 def fetch_documentation(source: Literal["python", "mdn"], path: str) -> str:
@@ -164,8 +177,10 @@ def fetch_documentation(source: Literal["python", "mdn"], path: str) -> str:
 An enum cannot be traversed. The path is restricted, and the final URL is checked after
 joining: same scheme, same host, and still under the source's base path. Together those
 checks reject `//host`, `..` segments, backslashes, an empty path, and a leading slash.
-Prefer this shape wherever the target set is enumerable — it converts a validation
-problem into a type problem.
+The fetch itself sets `allow_redirects=False` and refuses any 3xx status, so an
+allowlisted host cannot redirect the request to an unchecked target. Prefer this shape
+wherever the target set is enumerable; it converts a validation problem into a type
+problem.
 
 ---
 
