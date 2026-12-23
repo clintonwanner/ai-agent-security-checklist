@@ -103,6 +103,10 @@ class TestOut01(unittest.TestCase):
                 self.assertIs(call["unfurl_links"], False)
                 self.assertIs(call["unfurl_media"], False)
 
+    def test_ordinary_labels_survive(self):
+        text = "Status: open. Re: refund (note: urgent) at 10:30"
+        self.assertEqual(self.ns["strip_untrusted_urls"](text), text)
+
     def test_doc_does_not_overclaim_filter(self):
         self.assertNotIn("All untrusted URLs are removed", self.md)
         self.assertNotIn("Removing every URL not on", self.md)
