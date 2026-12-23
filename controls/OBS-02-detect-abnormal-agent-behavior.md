@@ -230,7 +230,7 @@ What changed, and why each part earns its place:
 - **Explicit thresholds a human chose and can explain**, not a learned model's score.
 - **`unexpected-tool-sequence` reads `session_id` and `tool` from the same OBS-01 log**
   and encodes expected order that a generic anomaly model would need much more data to
-  learn. The two Python functions below are runnable evaluators for the session and user
+  learn. The two Python functions above are runnable evaluators for the session and user
   rules; the other rules are definitions against the same stores.
 - **`injection-suspected-flag` treats the model's flag as one weak signal**, because
   attacker-controlled text can suppress the model's classification; it is not a boundary

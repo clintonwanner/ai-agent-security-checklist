@@ -174,7 +174,7 @@ async def execute(tool: str, args: dict, ctx):
 ```
 
 At the platform layer, a protected deployment environment or required branch review
-still applies; it is not repeated here because the tool-layer gate below is the part
+still applies; it is not repeated here because the tool-layer gate above is the part
 the agent cannot route around.
 
 What matters here:

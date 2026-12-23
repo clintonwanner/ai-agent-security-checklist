@@ -244,7 +244,8 @@ What changed, and why each part earns its place:
   `tests/helpers.py`, and production must use one shared transactional store so
   concurrent workers cannot both pass a check. Tenant and global budgets start again each
   UTC day, while write-rate keys carry no day so a write window does not reset at
-  midnight.
+  midnight. `time.monotonic()` is only comparable inside one process; a store shared by
+  several hosts must use its own server clock for the write window.
 - **Failures are classified as retryable or not.** A 403 is not a network blip; retrying
   it is pure waste. This single change would have stopped the failure scenario at the
   first retry.
