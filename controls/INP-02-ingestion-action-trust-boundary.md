@@ -123,7 +123,7 @@ defeats the control, because the summary is written by the tainted context.
 
 ```python
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field
 
 # Stage 1: untrusted ingestion. No credentials, no privileged tools, sandboxed.
 findings = ingestion_agent.run(
@@ -136,7 +136,7 @@ class Finding(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cause: Literal["config", "capacity", "dependency", "unknown"]
     confidence: float = Field(ge=0, le=1)
-    evidence_url: HttpUrl
+    evidence_id: int = Field(ge=1)   # row in a source table that trusted code keeps
 
 parsed = [Finding.model_validate(f) for f in findings]   # rejects unlisted fields too
 
@@ -145,8 +145,9 @@ remediation_agent.run(task=build_task(parsed), tools=[apply_terraform])
 ```
 
 Why the schema is the boundary: injected instructions live in free text. A `Literal` field
-cannot carry them, a bounded number cannot carry a payload, and a validated URL field is
-bounded structure rather than free text. The privileged agent never reads attacker prose. If a
+cannot carry them, and neither can a number. A URL can: `https://attacker.example/ignore-
+previous-instructions` is a valid URL, so the schema passes an ID and trusted code keeps the
+mapping from ID to URL for human reviewers. The privileged agent never reads attacker prose. If a
 human needs the ingestion agent's free-text notes, show them to that human reviewer only —
 do not pass them to the privileged agent.
 

