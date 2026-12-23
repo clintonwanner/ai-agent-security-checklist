@@ -181,9 +181,10 @@ What changed, and why each part earns its place:
   taken from the authenticated server-side session rather than from a model or tool
   argument. The payload is re-checked server-side against a simple classifier (a regex
   illustration, not a full DLP product) and rejected when its detected class differs from
-  the session class, so a caller cannot choose an allowed label to bypass the guard. The
-  call fails loudly instead of silently going out under the wrong agreement, which is the
-  line that would have stopped the failure scenario above.
+  the session class. This is not a complete PHI guard: a caller with an allowed session
+  class can still send unpatterned PHI, such as a diagnosis, date of birth, or medical
+  record number, that the regex misses. Regulated data needs a real DLP or classification
+  service, and a session class that excludes it, before relying on this check.
 - `zero_data_retention` and `training_opt_out` are recorded as verified facts about the
   contract, not settings the code merely hopes are true — the verification (step 4–6 in
   the test procedure) is what populates these fields, on a schedule, not once at

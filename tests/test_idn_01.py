@@ -70,6 +70,27 @@ class TestIdn01Isolation(unittest.TestCase):
         self.assertIn("sts:AssumeRole", self.hardened)
         self.assertNotIn("AWS_PROFILE=agent-coding", self.hardened)
 
+    def test_first_role_hop_permission_and_metadata_block_are_shown(self):
+        self.assertIn(
+            'resource "aws_iam_user_policy" "engineer_assume_launcher"',
+            self.hardened,
+        )
+        first_hop = self.hardened.split(
+            'resource "aws_iam_user_policy" "engineer_assume_launcher"', 1
+        )[1].split(
+            'resource "aws_iam_role_policy" "launcher_assume_agent"', 1
+        )[0]
+        self.assertIn("user = aws_iam_user.engineer.name", first_hop)
+        self.assertIn("Resource = aws_iam_role.agent_launcher.arn", first_hop)
+        self.assertIn("sts:AssumeRole", first_hop)
+        launcher = self.hardened.split(
+            'resource "aws_iam_role_policy" "launcher_assume_agent"', 1
+        )[1].split('resource "aws_iam_role" "coding_agent"', 1)[0]
+        self.assertIn("Resource = aws_iam_role.coding_agent.arn", launcher)
+        self.assertIn("first hop", self.hardened.lower())
+        self.assertIn("169.254.169.254", self.hardened)
+        self.assertIn("metadata", self.hardened.lower())
+
     def test_launcher_script_is_valid_and_passes_only_temporary_credentials(self):
         blocks = fenced_blocks(self.hardened, "bash")
         self.assertEqual(len(blocks), 1)

@@ -98,6 +98,19 @@ resource "aws_iam_role" "agent_launcher" {
   })
 }
 
+resource "aws_iam_user_policy" "engineer_assume_launcher" {
+  user = aws_iam_user.engineer.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "sts:AssumeRole"
+      Resource = aws_iam_role.agent_launcher.arn
+    }]
+  })
+}
+
 resource "aws_iam_role_policy" "launcher_assume_agent" {
   role = aws_iam_role.agent_launcher.id
   policy = jsonencode({
@@ -141,8 +154,9 @@ resource "aws_iam_role_policy" "coding_agent" {
 ```
 
 ```bash
-# Trusted launcher, outside the agent container, assumes the role and passes
-# only temporary STS credentials into a separate container.
+# First hop: the engineer assumes agent-launcher (permission in the HCL above),
+# then the trusted launcher, outside the agent container, assumes coding_agent
+# and passes only temporary STS credentials into a separate container.
 creds=$(aws sts assume-role \
   --role-arn arn:aws:iam::123456789012:role/agent-coding-readonly \
   --role-session-name coding-agent \
@@ -151,6 +165,8 @@ creds=$(aws sts assume-role \
   --output text)
 set -- $creds
 
+# On a cloud host, block link-local metadata 169.254.169.254 from the
+# container network; an unblocked container can read an instance profile.
 docker run --rm -it \
   --user 10001:10001 \
   --read-only --tmpfs /tmp \
@@ -167,10 +183,13 @@ docker run --rm -it \
 
 What changed:
 
-- **Separate role, assumed explicitly through a launcher.** The trust policy names the
-  launcher role, not the engineer's IAM user. The launcher calls `sts:AssumeRole` and hands
-  the agent container only temporary STS credentials for the read-only role. Session name
-  `coding-agent` appears in every CloudTrail event, so attribution is automatic.
+- **Separate role, assumed explicitly through a two-hop chain.** The engineer's IAM user
+  has `sts:AssumeRole` on `agent-launcher` only, the launcher role has `sts:AssumeRole`
+  on `coding_agent`, and the agent role's trust policy names the launcher role, not the
+  engineer's IAM user. Both the trust policy and the caller's permission are required.
+  The launcher calls `sts:AssumeRole` and hands the agent container only temporary STS
+  credentials for the read-only role. Session name `coding-agent` appears in every
+  CloudTrail event, so attribution is automatic.
 - **Read-only, one log group.** The log resource is pinned to the account, region, and log
   group prefix instead of wildcards. Compare to the administrator profile it replaced.
 - **One-hour maximum session.** A leaked credential expires on its own.
@@ -181,6 +200,10 @@ What changed:
   SSH agent socket, Docker socket, or any credential file. Keep `.env` and credential
   files out of the mounted workspace, and set the engineer's home directory to mode `0700`
   as defense in depth.
+- **Block the cloud metadata address from the container.** On a cloud host with an
+  instance profile, an unblocked container can reach link-local `169.254.169.254` and
+  obtain the host's role credentials regardless of the STS variables passed in. Block that
+  address at the host or network layer; the container flags above do not cover it.
 - **The agent environment never holds the engineer's long-lived keys.** In this example
   the trusted launcher may use the engineer's identity, but that identity stops at the
   launcher boundary; the container receives only the role's temporary credentials. For

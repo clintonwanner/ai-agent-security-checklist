@@ -143,8 +143,11 @@ def _filter_hash(filter_expr: str) -> str:
 async def request_approval(tool: str, args: dict, rationale: str) -> Approval:
     if tool != "bulk_delete_records":
         raise ToolError(f"no approval renderer for tool {tool}")
-
-    filter_expr = str(args["filter"])   # frozen before any await
+    if type(args) is not dict or set(args) != {"filter"}:
+        raise ToolError("bulk_delete_records accepts only filter")
+    filter_expr = args["filter"]        # frozen before any await
+    if not isinstance(filter_expr, str) or not filter_expr:
+        raise ToolError("filter must be a non-empty string")
     async with db.snapshot() as snap:
         matched = await snap.count_matching(filter_expr)
         sample = await snap.sample_matching(filter_expr, n=5)
@@ -179,17 +182,20 @@ async def request_approval(tool: str, args: dict, rationale: str) -> Approval:
 
 What changed, and why each part earns its place:
 
-- **Unsupported tools raise `ToolError`.** The function no longer accepts any tool and
-  silently returns `None` for the ones it does not render; an unhandled gated tool cannot
-  be mistaken for an approval.
+- **Unsupported tools and unknown arguments raise `ToolError`.** The function no
+  longer accepts any tool and silently returns `None` for the ones it does not render, and
+  `bulk_delete_records` accepts only a string `filter`. The approver sees the complete
+  validated argument set instead of a filter with hidden extras such as `cascade` or
+  `tenant`.
 - **`affected_count` and `sample_rows` come from the database, computed against a frozen
   copy of the actual filter** inside one read snapshot, not from the model describing what
   it thinks the filter does. This is the field that would have stopped the failure scenario.
 - **The literal filter expression is shown, unedited, together with its hash.** A human who
   reads SQL or a query DSL can catch `last_login IS NULL` in a way they cannot catch "stale
   accounts." The count and sample are still a point-in-time view: the executor must re-count
-  before deleting and refuse to run, or request new approval, if the result set changed.
-  That check belongs with execution (see HIL-01); this example shows the request side.
+  immediately before deleting and refuse to run, or request new approval, if the result set
+  changed. HIL-01's execution example does not implement that re-count, so it must be
+  added at the execution layer; this example shows only the request side.
 - **The model's rationale is still shown, but labeled and positioned after the facts,** so
   it functions as context, not as the thing being evaluated.
 - **A size threshold escalates to explicit, distinct approvers.** The request lists

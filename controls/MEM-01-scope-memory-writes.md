@@ -128,133 +128,93 @@ a schema that ties the writing session to that tenant, a verification path only 
 reviewer can use, and a purge step that records what was purged:
 
 ```sql
--- The sessions table already exists in the application; UNIQUE (id, tenant_id)
--- is what lets the memory table require the session to belong to the tenant.
-CREATE TABLE sessions (
-    id UUID PRIMARY KEY,
-    tenant_id UUID NOT NULL REFERENCES tenants(id),
-    UNIQUE (id, tenant_id)
-);
+-- sessions already exists; add the key the composite foreign keys need.
+ALTER TABLE sessions ADD CONSTRAINT sessions_id_tenant_key UNIQUE (id, tenant_id);
 
 CREATE TABLE agent_memory (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     written_by_session UUID NOT NULL,
-    source_type TEXT NOT NULL CHECK (source_type IN
-        ('user_stated', 'model_inferred', 'tool_output')),
-    source_ref TEXT,                 -- ticket ID, message ID, or tool call ID
+    source_type TEXT NOT NULL CHECK (source_type IN ('user_stated', 'model_inferred', 'tool_output')),
+    source_ref TEXT,
     fact TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '90 days'),
     purged_at TIMESTAMPTZ,
     UNIQUE (id, tenant_id),
-    FOREIGN KEY (written_by_session, tenant_id)
-        REFERENCES sessions (id, tenant_id)
+    FOREIGN KEY (written_by_session, tenant_id) REFERENCES sessions (id, tenant_id)
 );
 
-CREATE INDEX idx_agent_memory_tenant_active
-    ON agent_memory (tenant_id)
-    WHERE purged_at IS NULL;
-
 CREATE TABLE memory_verifications (
-    memory_id UUID PRIMARY KEY,
-    tenant_id UUID NOT NULL,
-    reviewer_session UUID NOT NULL,
+    memory_id UUID PRIMARY KEY, tenant_id UUID NOT NULL, reviewer_session UUID NOT NULL,
     reviewed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    FOREIGN KEY (memory_id, tenant_id)
-        REFERENCES agent_memory (id, tenant_id),
-    FOREIGN KEY (reviewer_session, tenant_id)
-        REFERENCES sessions (id, tenant_id)
+    FOREIGN KEY (memory_id, tenant_id) REFERENCES agent_memory (id, tenant_id),
+    FOREIGN KEY (reviewer_session, tenant_id) REFERENCES sessions (id, tenant_id)
 );
 
 CREATE TABLE memory_purge_log (
-    memory_id UUID NOT NULL REFERENCES agent_memory(id),
-    purged_by UUID NOT NULL REFERENCES sessions(id),
-    reason TEXT NOT NULL,
-    purged_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    memory_id UUID NOT NULL, tenant_id UUID NOT NULL, purged_by UUID NOT NULL,
+    reason TEXT NOT NULL, purged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (memory_id, tenant_id) REFERENCES agent_memory (id, tenant_id),
+    FOREIGN KEY (purged_by, tenant_id) REFERENCES sessions (id, tenant_id)
 );
 ```
 
 ```python
 import uuid
-
 WRITER_SOURCE_TYPES = frozenset({"user_stated", "model_inferred", "tool_output"})
-HUMAN_REVIEWERS = frozenset({"sec-reviewer"})  # authenticated human role, not model input
+HUMAN_REVIEWERS = frozenset({"sec-reviewer"})  # authenticated role, not model input
 
 def write_memory(session, fact: str, source_type: str = "model_inferred",
                  source_ref=None) -> str:
     # Tenant and writing session come from the authenticated server-side session.
     if source_type not in WRITER_SOURCE_TYPES:
-        raise PermissionError("writer cannot store agent_verified provenance")
+        raise PermissionError("writer cannot store verified provenance")
     memory_id = str(uuid.uuid4())
     db.execute(
-        """
-        INSERT INTO agent_memory
-            (id, tenant_id, written_by_session, source_type, source_ref, fact)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        """,
-        (memory_id, session.tenant_id, session.session_id,
-         source_type, source_ref, fact),
+        """INSERT INTO agent_memory (id, tenant_id, written_by_session, source_type, source_ref, fact)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
+        (memory_id, session.tenant_id, session.session_id, source_type, source_ref, fact),
     )
     return memory_id
-
 def read_memory(session) -> list[dict]:
     # No tenant argument: the tenant comes from the authenticated session object.
-    rows = db.query(
-        """
-        SELECT m.fact, m.source_type, m.source_ref, m.created_at,
-               (v.memory_id IS NOT NULL) AS verified
-        FROM agent_memory m
-        LEFT JOIN memory_verifications v ON v.memory_id = m.id
-        WHERE m.tenant_id = %s AND m.purged_at IS NULL AND m.expires_at > now()
-        """,
+    return db.query(
+        """SELECT m.fact, m.source_type, m.source_ref, m.created_at,
+                  CASE WHEN v.memory_id IS NULL THEN 'unverified' ELSE 'verified' END AS trust
+           FROM agent_memory m
+           LEFT JOIN memory_verifications v ON v.memory_id = m.id
+           WHERE m.tenant_id = %s AND m.purged_at IS NULL AND m.expires_at > now()""",
         (session.tenant_id,),
     )
-    return [
-        {
-            "fact": row["fact"],
-            "source_type": row["source_type"],
-            "source_ref": row["source_ref"],
-            "created_at": row["created_at"],
-            "trust": "verified" if row["verified"] else "unverified",
-        }
-        for row in rows
-    ]
-
 def verify_memory(reviewer_session, memory_id: str) -> None:
     if (not getattr(reviewer_session, "is_human", False)
             or reviewer_session.reviewer_id not in HUMAN_REVIEWERS):
         raise PermissionError("only an authorized human reviewer can verify memory")
     changed = db.execute(
-        """
-        INSERT INTO memory_verifications (memory_id, tenant_id, reviewer_session)
-        SELECT id, tenant_id, %s FROM agent_memory
-        WHERE id = %s AND tenant_id = %s AND purged_at IS NULL
-        """,
+        """INSERT INTO memory_verifications (memory_id, tenant_id, reviewer_session)
+           SELECT id, tenant_id, %s FROM agent_memory
+           WHERE id = %s AND tenant_id = %s AND purged_at IS NULL AND expires_at > now()""",
         (reviewer_session.session_id, memory_id, reviewer_session.tenant_id),
     )
     if changed != 1:
         raise PermissionError("memory entry not found for this tenant")
-
 def purge_memory(session, memory_id: str, reason: str) -> None:
     if not reason:
         raise ValueError("purge reason required")
-    changed = db.execute(
-        """
-        UPDATE agent_memory SET purged_at = now()
-        WHERE id = %s AND tenant_id = %s AND purged_at IS NULL
-        """,
-        (memory_id, session.tenant_id),
-    )
-    if changed != 1:
-        raise PermissionError("memory entry not found for this tenant")
-    db.execute(
-        """
-        INSERT INTO memory_purge_log (memory_id, purged_by, reason)
-        VALUES (%s, %s, %s)
-        """,
-        (memory_id, session.session_id, reason),
-    )
+    with db.transaction():  # update and audit row commit or roll back together
+        changed = db.execute(
+            """UPDATE agent_memory SET purged_at = now()
+               WHERE id = %s AND tenant_id = %s AND purged_at IS NULL""",
+            (memory_id, session.tenant_id),
+        )
+        if changed != 1:
+            raise PermissionError("memory entry not found for this tenant")
+        db.execute(
+            """INSERT INTO memory_purge_log (memory_id, tenant_id, purged_by, reason)
+               VALUES (%s, %s, %s, %s)""",
+            (memory_id, session.tenant_id, session.session_id, reason),
+        )
 ```
 
 What changed, and why each part earns its place:
@@ -265,25 +225,26 @@ What changed, and why each part earns its place:
   `(written_by_session, tenant_id) REFERENCES sessions (id, tenant_id)` makes the database
   reject a row that pairs a session with another tenant, so a bug in the write path cannot
   cross tenants either. This is the line that would have stopped the cross-tenant read.
-- **Source provenance is not writer-controlled.** The write path accepts only
-  `user_stated`, `model_inferred`, or `tool_output`; the database CHECK constraint does
-  not even allow an `agent_verified` value in `agent_memory`, so a direct insert by the
-  writer cannot self-verify either. Human verification is a separate row in
-  `memory_verifications` written only by `verify_memory` after checking the authenticated
-  human reviewer, with a composite foreign key that also keeps the reviewer in the same
-  tenant. The read path labels entries `verified` only when that row exists and
-  `unverified` otherwise, which addresses the poisoned billing-tier claim read back as an
-  established fact. The agent's database role should have no INSERT on
-  `memory_verifications`; the reviewer service uses a separate role. This example enforces
-  the schema constraint and checks the reviewer in application code; the role grant itself
-  is deployment configuration not shown here.
+- **Source provenance is limited to three unverified labels; verification is separate.**
+  `write_memory` accepts only the caller-supplied labels `user_stated`, `model_inferred`,
+  or `tool_output`, and the database CHECK constraint rejects `agent_verified`, so a
+  writer cannot self-verify. The caller chooses among those three labels, so `source_type`
+  is a provenance hint, not a trust decision. Only a `memory_verifications` row written by
+  `verify_memory` after checking the human reviewer marks an entry verified; the reviewer
+  session must come from authenticated server context, never request input, and a
+  composite foreign key keeps reviewer and entry in the same tenant. `read_memory` labels
+  entries `verified` only when that row exists and `unverified` otherwise, which
+  addresses the poisoned billing-tier claim read back as an established fact. The agent's
+  database role should have no INSERT on `memory_verifications`, with the reviewer service
+  on a separate role; that grant is deployment configuration not shown here.
 - **`written_by_session` and `source_ref` give every entry a concrete trail back to the
   ticket or message that produced it,** so "where did the agent learn this" is a query, not
   an investigation.
-- **Expiry and purge are both implemented.** `expires_at` defaults every entry to a
-  90-day lifetime, `purged_at` marks an entry removed while preserving the row, and
-  `purge_memory` sets it only for the caller's tenant and writes an audit row to
-  `memory_purge_log`. The read path filters out expired and purged rows. Hard deletion
+- **Expiry and purge are both implemented atomically.** `expires_at` defaults every entry
+  to a 90-day lifetime, `purged_at` marks an entry removed while preserving the row, and
+  `purge_memory` handles only the caller's tenant and marks the row while inserting its
+  `memory_purge_log` audit row in one transaction, so both commit or roll back
+  together. The read and verify paths filter out expired and purged rows. Hard deletion
   from replicas and caches is still an operational step outside this example.
 
 ## Common objections

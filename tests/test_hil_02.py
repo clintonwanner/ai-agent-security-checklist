@@ -90,7 +90,7 @@ class TestHil02ApprovalCard(unittest.TestCase):
         self.assertEqual(self.cards, [])
 
     def test_card_uses_frozen_filter_and_one_snapshot(self):
-        args = {"filter": "status = 'stale'", "table": "tickets"}
+        args = {"filter": "status = 'stale'"}
 
         def mutate():
             args["filter"] = "1=1"
@@ -139,9 +139,32 @@ class TestHil02ApprovalCard(unittest.TestCase):
             post["required_approvers"], ["support-lead", "security-reviewer"]
         )
 
+    def test_unknown_arguments_are_rejected_before_any_card(self):
+        bad_args = [
+            {"filter": "status = 'stale'", "cascade": True},
+            {"filter": "status = 'stale'", "tenant": "other"},
+            {"filter": "status = 'stale'", "table": "tickets"},
+            {"table": "tickets"},
+            {"filter": 123},
+            {"filter": ""},
+        ]
+        for args in bad_args:
+            with self.subTest(args=args):
+                self.cards.clear()
+                self.approvals.posts.clear()
+                self.db.filters.clear()
+                with self.assertRaises(ToolError):
+                    asyncio.run(
+                        self.request_approval("bulk_delete_records", args, "cleanup")
+                    )
+                self.assertEqual(self.cards, [])
+                self.assertEqual(self.approvals.posts, [])
+                self.assertEqual(self.db.filters, [])
+
     def test_doc_states_unsupported_tools_and_snapshot_limits(self):
-        self.assertIn("Unsupported tools raise", self.md)
+        self.assertIn("Unsupported tools and unknown arguments raise", self.md)
         self.assertIn("point-in-time view", self.md)
+        self.assertIn("HIL-01's execution example does not implement that re-count", self.md)
         self.assertIn("required_approvers", self.md)
 
 

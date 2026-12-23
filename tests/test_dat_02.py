@@ -61,9 +61,23 @@ class TestDat02ClassificationGuard(unittest.TestCase):
 
         self.assertEqual(self.classify_payload("patient SSN 123-45-6789"), "phi")
 
+    def test_unpatterned_phi_passes_allowed_session_class(self):
+        result = self.call_model(
+            "Diagnosis: diabetes; DOB 02/14/1978; MRN 123 45 6789",
+            SimpleNamespace(data_class="internal"),
+        )
+        self.assertEqual(result, "model-response")
+        self.assertEqual(len(self.calls), 1)
+
     def test_doc_requires_session_derived_classification(self):
-        self.assertIn("authenticated server-side session", self.md)
+        flat = " ".join(self.md.split())
+        self.assertIn("authenticated server-side session", flat)
         self.assertIn("never from", self.block)
+        self.assertNotIn(
+            "a caller cannot choose an allowed label to bypass the guard", flat
+        )
+        self.assertIn("unpatterned PHI", flat)
+        self.assertIn("real DLP", flat)
 
 
 if __name__ == "__main__":

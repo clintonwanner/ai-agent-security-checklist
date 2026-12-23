@@ -93,107 +93,114 @@ deploy:
     - when: manual
 ```
 
-**Hardened** — the gate is stricter for agents, not looser:
-
-```yaml
-deploy:
-  script: ./deploy.sh
-  rules:
-    - when: manual
-  allow_failure: false
-  environment:
-    name: production        # protected environment; approvers defined outside this file
-```
-
-Enforce it at the platform layer too, so no pipeline edit can remove it:
-
-```hcl
-resource "github_branch_protection" "main" {
-  repository_id = github_repository.app.node_id
-  pattern       = "main"
-
-  required_pull_request_reviews {
-    required_approving_review_count = 1
-    require_code_owner_reviews      = true
-    # The agent's identity cannot satisfy a review requirement.
-    dismiss_stale_reviews           = true
-  }
-
-  # No bypass list. An agent added here would silently defeat the gate.
-  enforce_admins = true
-}
-```
-
-And in the tool layer, for agents acting outside CI:
+**Hardened**: default-deny at the tool layer, with read-only tools named explicitly:
 
 ```python
-import copy
-import hashlib
-import json
-import time
+import copy, hashlib, json, math, time
 
-REQUIRES_APPROVAL = {"apply_terraform", "rotate_credentials", "send_customer_email"}
+READ_ONLY_TOOLS = frozenset({"get_ticket", "list_tickets"})
 AUTHORIZED_APPROVERS = frozenset({"ops-lead", "sec-reviewer"})
 APPROVAL_TTL_SECONDS = 300
 USED_APPROVALS = set()  # production: shared atomic store, see note below
 
-def _args_hash(args: dict) -> str:
-    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+def _check_json(value):
+    if type(value) in (str, int, bool) or value is None:
+        return
+    if type(value) is float and math.isfinite(value):
+        return
+    if type(value) is list:
+        for item in value:
+            _check_json(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ToolError("arguments must be JSON with string keys")
+            _check_json(item)
+        return
+    raise ToolError("arguments must be JSON-native types")
+def _args_hash(args) -> str:
+    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+def _deny(ctx, tool, reason):
+    # Structured denial event for OBS-02's repeated-approval-denial rule.
+    hil_denials.record(session_id=ctx.session_id, tool=tool, reason=reason)
+    raise ToolError(reason)
 
 async def execute(tool: str, args: dict, ctx):
-    if tool not in REQUIRES_APPROVAL:
-        return await TOOLS[tool](**args)
-
+    if not isinstance(tool, str) or tool not in TOOLS:
+        _deny(ctx, "unregistered", "unknown tool")
+    if type(args) is not dict:
+        _deny(ctx, tool, "arguments must be an object")
+    try:
+        _check_json(args)
+        frozen_args = copy.deepcopy(args)
+        _check_json(frozen_args)
+    except ToolError as exc:
+        _deny(ctx, tool, str(exc))
+    if tool in READ_ONLY_TOOLS:
+        return await TOOLS[tool](**frozen_args)
     # Freeze the arguments the approver sees and the call will run.
-    frozen_args = copy.deepcopy(args)
     args_hash = _args_hash(frozen_args)
+    deadline = time.monotonic() + APPROVAL_TTL_SECONDS
     req = await approvals.create(
-        tool=tool,
-        args_hash=args_hash,
-        args_preview=copy.deepcopy(frozen_args),
+        tool=tool, args_hash=args_hash, args_preview=copy.deepcopy(frozen_args),
         agent_session=ctx.session_id,
-        preview=render_preview(tool, copy.deepcopy(frozen_args)),   # see HIL-02
+        preview=render_preview(tool, copy.deepcopy(frozen_args)),  # see HIL-02
         expires_at=time.time() + APPROVAL_TTL_SECONDS,
     )
-
     decision = await approvals.wait(req.id, timeout=APPROVAL_TTL_SECONDS)
-    now = time.time()
     if decision is None or decision.status != "approved":
-        raise ToolError("not approved")
+        _deny(ctx, tool, "not approved")
     if (decision.request_id != req.id or decision.tool != tool
             or decision.args_hash != args_hash):
-        raise ToolError("approval does not match request")
+        _deny(ctx, tool, "approval does not match request")
     approver = getattr(decision, "approver_id", None)
     if (not isinstance(approver, str) or not approver
             or approver not in AUTHORIZED_APPROVERS
             or approver == ctx.agent_identity_id):
-        raise ToolError("approver not permitted")
-    if now >= req.expires_at or now >= decision.expires_at:
-        raise ToolError("approval expired")
+        _deny(ctx, tool, "approver not permitted")
+    expires_at = getattr(decision, "expires_at", None)
+    if (time.monotonic() >= deadline or time.time() >= req.expires_at
+            or not isinstance(expires_at, (int, float)) or time.time() >= expires_at):
+        _deny(ctx, tool, "approval expired")
     if _args_hash(frozen_args) != args_hash:
-        raise ToolError("frozen arguments changed")
+        _deny(ctx, tool, "frozen arguments changed")
     # Single-use check immediately before dispatch (shared atomic store in production).
     if req.id in USED_APPROVALS:
-        raise ToolError("approval already used")
+        _deny(ctx, tool, "approval already used")
     USED_APPROVALS.add(req.id)
-
     return await TOOLS[tool](**frozen_args)
 ```
 
+At the platform layer, a protected deployment environment or required branch review
+still applies; it is not repeated here because the tool-layer gate below is the part
+the agent cannot route around.
+
 What matters here:
 
-- **The check is in `execute`,** before dispatch. The agent cannot route around it.
+- **Default deny.** Only tools named in the short `READ_ONLY_TOOLS` set run without
+  approval. Every other registered tool requires approval, an unknown tool name raises,
+  and the check is in `execute` before dispatch. Adding a new tool does not add it to the
+  bypass list by accident.
+- **Only JSON-native arguments are accepted.** Tuples, sets, bytes, non-string keys,
+  non-finite numbers, and custom objects raise before freezing, previewing, or hashing.
+  A tuple can no longer collide with the list it looks like in JSON.
 - **Arguments are frozen before approval and bound to the decision.** The approval request
   carries its ID, tool name, and canonical argument hash; the decision is accepted only if
   all three match. Dispatch runs the frozen copy, so mutating the caller's dictionary while
   approval is pending cannot change what executes.
 - **Missing, unknown, and self approvers are refused.** The approver must be non-empty, in
-  the authorized approver list, and different from the agent's own identity.
-- **Expiry and single use are checked immediately before dispatch.** An approved decision
-  past its expiry is denied, and a request ID can be redeemed once. This minimal example
-  keeps used request IDs in memory; production needs a shared atomic store covering both
-  redemption and dispatch so two workers cannot both run the same approval.
+  the authorized approver list, and different from the agent's own identity, and each
+  refusal is recorded.
+- **Expiry checks a monotonic deadline and the service expiry.** The local deadline uses
+  `time.monotonic()` and the request and decision expiry timestamps are checked too, so a
+  backward clock step cannot revive an expired approval. Single use is checked immediately
+  before dispatch; this minimal example keeps used request IDs in memory, and production
+  needs a shared atomic store covering redemption and dispatch so two workers cannot both
+  run the same approval.
+- **Every refusal records a denial event.** `hil_denials.record` receives the authenticated
+  session ID, tool, and reason so OBS-02's repeated-approval-denial rule has a real source.
 
 ---
 
