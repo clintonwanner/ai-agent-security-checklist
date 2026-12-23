@@ -285,11 +285,13 @@ What changed, and why each part earns its place:
   keeps a correlation handle without writing attacker or model text that may contain
   secrets. If investigators need the full text, put it in the separate tightly
   access-controlled store under the same call ID, not in this log.
-- **Building and sending an entry is failure-tolerant.** Odd values such as lone
+- **Building an entry is failure-tolerant.** Odd values such as lone
   surrogates, circular structures, missing result fields, or non-byte `raw` values are
   summarized or HMAC'd rather than raising. If building or serializing the entry still
   fails, the logger sends a minimal record with `call_id`, `ts`, and an error marker
-  instead of losing the call or crashing the caller.
+  instead of losing the call or crashing the caller. A delivery failure is not handled
+  here: `put_record` raises, and the deployment must decide whether to retry, buffer, or
+  stop the agent.
 - **Result status and exception text get the same treatment.** Recognized statuses stay
   readable; any other status string becomes an HMAC marker, and exception messages are
   represented by length and HMAC, so error text cannot smuggle a credential into the log.

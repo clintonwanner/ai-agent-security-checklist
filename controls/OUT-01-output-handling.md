@@ -150,7 +150,7 @@ ALLOWED_ATTACHMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}\.(pdf|png|txt)$")
 # gluing a second URL to an allowed one.
 ALLOWED_LINK = re.compile(r"https://docs\.internal\.example\.com/[A-Za-z0-9/_.-]*")
 LOOKS_LIKE_LINK = re.compile(
-    r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]|@|xn--|(?:^|[^a-z0-9])[a-z][a-z0-9+.-]*:"
+    r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]|@|xn--|(?:^|[^a-z0-9])[a-z][a-z0-9+.-]*:\S"
 )
 
 def strip_untrusted_urls(text: str) -> str:
@@ -204,7 +204,7 @@ What changed, and why each part earns its place:
   It matches the whole token because checking only the first host lets
   `https://allowed/x](https://attacker/...)` through. It is a heuristic, not a complete
   URL parser: a scheme-free host, a bare hostname, or an obfuscated form can survive as
-  text. **The plain-text posting settings are the layer that would have stopped the
+  text, and harmless text such as `note:urgent` is removed. **The plain-text posting settings are the layer that would have stopped the
   failure scenario above;** the filter is a simple extra layer that matters if a consumer
   ignores those flags or copies the filter elsewhere.
 - **`subprocess.run` with an argv list and `shell=False`** replaces `os.system` with a
