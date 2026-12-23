@@ -1,0 +1,100 @@
+import subprocess
+import unittest
+from types import SimpleNamespace
+
+from helpers import find_block, read_control
+
+
+class FakeLLM:
+    def __init__(self):
+        self.summary = ""
+
+    def summarize(self, ticket_body):
+        return self.summary
+
+
+class FakeSlack:
+    def __init__(self):
+        self.calls = []
+
+    def post_message(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+class TestOut01(unittest.TestCase):
+    def setUp(self):
+        md = read_control("OUT-01-output-handling.md")
+        block = find_block(md, "python", "def post_summary")
+        self.llm = FakeLLM()
+        self.slack = FakeSlack()
+        self.run_calls = []
+        ns = {"llm": self.llm, "slack_client": self.slack}
+        exec(compile(block, "OUT-01 hardened", "exec"), ns)
+        self.ns = ns
+
+        def fake_run(args, **kwargs):
+            self.run_calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0)
+
+        ns["subprocess"] = SimpleNamespace(run=fake_run)
+        self.post_summary = ns["post_summary"]
+        self.fetch_attachment = ns["fetch_attachment"]
+
+    def test_url_forms_are_removed_and_posted_plain_text(self):
+        payloads = [
+            "![status](https://attacker.example/t.png?d=secret)",
+            "[click](https://attacker.example/x)",
+            "see https://attacker.example/x now",
+            "www.attacker.example/x",
+            "![alt][ref]\n\n[ref]: https://attacker.example/x",
+            "![s](<https://attacker.example/x>)",
+            "**https://attacker.example/x**",
+            "https://attacker.example/x",
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                self.llm.summary = payload
+                self.post_summary("fictional ticket")
+                call = self.slack.calls[-1]
+                self.assertEqual(call["channel"], "#support-ops")
+                self.assertNotIn("attacker.example", call["text"])
+                self.assertIn("[link removed]", call["text"])
+                self.assertIs(call["mrkdwn"], False)
+                self.assertIs(call["unfurl_links"], False)
+                self.assertIs(call["unfurl_media"], False)
+
+    def test_allowlisted_url_remains_other_urls_removed(self):
+        self.llm.summary = (
+            "see https://docs.internal.example.com/guide and "
+            "https://attacker.example/x"
+        )
+        self.post_summary("fictional ticket")
+        call = self.slack.calls[-1]
+        self.assertIn("https://docs.internal.example.com/guide", call["text"])
+        self.assertNotIn("attacker.example", call["text"])
+        self.assertIs(call["mrkdwn"], False)
+
+    def test_fetch_attachment_validates_name_and_uses_argv(self):
+        self.fetch_attachment("report.pdf")
+        self.assertEqual(len(self.run_calls), 1)
+        args, kwargs = self.run_calls[0]
+        self.assertEqual(args, ["curl", "-O", "https://files.internal/report.pdf"])
+        self.assertIs(kwargs["shell"], False)
+        self.assertIs(kwargs["check"], True)
+        self.assertEqual(kwargs["timeout"], 10)
+
+        for bad in [
+            "../../etc/passwd",
+            "report.pdf;rm -rf /",
+            "report.exe",
+            "",
+            "a" * 65 + ".pdf",
+        ]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.fetch_attachment(bad)
+        self.assertEqual(len(self.run_calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

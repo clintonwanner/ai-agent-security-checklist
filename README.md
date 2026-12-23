@@ -6,9 +6,10 @@ credentials, and the ability to take real actions on real systems.
 Most AI security guidance stops at the model. This checklist starts where the damage
 actually happens: an agent with a token, a tool, and untrusted text in its context window.
 
-Every control states what to check, why it matters, how to test it, and what the hardened
-version looks like in real configuration or code. It is written to be used during a design
-review or a pre-launch check, not read once and forgotten.
+Every control states what to check, why it matters, how to test it, and an illustrative
+hardened example in configuration or code. The examples are illustrative, and the ones that
+can run offline are tested by the files under `tests/`. It is written to be used during a
+design review or a pre-launch check, not read once and forgotten.
 
 **Status: draft.** 16 controls published across 10 of 12 domains. TEN (multi-tenant
 isolation) and A2A (multi-agent communication) have no controls yet — flagged in the domain
@@ -27,6 +28,22 @@ each control gives you something to cite.
 
 **If you are reviewing someone else's system:** the "How to test" section of each control
 is written to be executable by someone who did not build the thing.
+
+---
+
+## Tests
+
+The illustrative examples that can run offline have tests under `tests/`. Run them from the
+repository root with:
+
+```bash
+python3 -m unittest discover -s tests -p "test_*.py" -v
+```
+
+The tests need Python 3 with the `pydantic` and `PyYAML` packages (pydantic validates
+the INP-02 schema; PyYAML parses the DAT-01 policy). They use only fictional data and
+reserved example domains, and make no network calls; the npm supply-chain test runs `npm`
+against a temporary local package with `--offline`.
 
 ---
 
@@ -86,9 +103,10 @@ knows where to start.
 ## Framework mapping
 
 Each control maps to public frameworks so findings can be cited in questionnaires and
-audit conversations. Mappings are verified against the current published version of each
-framework before a control ships — an unverified mapping is worse than no mapping, because
-someone will quote it to an auditor.
+audit conversations. The framework mappings target the OWASP Top 10 for LLM Applications
+2025 list and are pending an update to the 2026 list. Check mappings against the current
+published version of each framework before citing them in an audit — an unverified mapping
+is worse than no mapping, because someone will quote it to an auditor.
 
 **This checklist is organized by what you review, not by what can go wrong.** OWASP already
 maintains the authoritative risk taxonomies and does it better than a restatement would.
@@ -129,8 +147,9 @@ the architecture; every control cites the risks it mitigates.
 ## Who wrote this
 
 [Wanner Labs](https://wannerlabs.com) — an independent security practice focused on AI
-systems. Written by a security director who also builds agentic systems in production,
-which is the only reason the examples are real configuration rather than advice.
+systems. Written by a security director who also builds agentic systems in production.
+The examples are illustrative, not production configuration; the runnable ones are tested
+by the files under `tests/`.
 
 If your team is shipping agents and wants a structured review, [get in
 touch](https://wannerlabs.com/#contact).

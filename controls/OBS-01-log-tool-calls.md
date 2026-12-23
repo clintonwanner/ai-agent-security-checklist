@@ -124,27 +124,37 @@ def log_tool_call(tool_name, status):
     logger.info(f"{tool_name} {status}")
 ```
 
-**Hardened** — structured, redacted by field, sent to a store the agent cannot write to:
+**Hardened** — structured, redacted by field with a keyed HMAC, sent to a store the agent
+cannot write to:
 
 ```python
-import json
 import hashlib
+import hmac
+import json
+import os
 import time
 import boto3
 
 SENSITIVE_ARG_KEYS = {"api_key", "password", "ssn", "credit_card"}
+# Loaded by the log-writer process from a secret manager/KMS outside the log
+# store and outside the agent's runtime. Never store this key in the logs.
+REDACTION_KEY = os.environ["LOG_REDACTION_KEY"].encode()
 firehose = boto3.client("firehose")  # agent's own IAM role has no access to this stream
 
-def redact(args: dict) -> dict:
-    """Keep shape for investigation; strip or hash values that shouldn't be
-    stored verbatim."""
-    out = {}
-    for k, v in args.items():
-        if k.lower() in SENSITIVE_ARG_KEYS:
-            out[k] = f"<redacted:sha256:{hashlib.sha256(str(v).encode()).hexdigest()[:12]}>"
-        else:
-            out[k] = v
-    return out
+def _redact_value(value) -> str:
+    digest = hmac.new(REDACTION_KEY, str(value).encode(), hashlib.sha256).hexdigest()[:16]
+    return f"<redacted:hmac-sha256:{digest}>"
+
+def redact(value, key=None):
+    """Recursively keep shape for investigation; replace sensitive keys with
+    a keyed HMAC marker instead of the value. Nested dicts and lists are handled."""
+    if key is not None and str(key).lower() in SENSITIVE_ARG_KEYS:
+        return _redact_value(value)
+    if isinstance(value, dict):
+        return {k: redact(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(v) for v in value]
+    return value
 
 def log_tool_call(tool_name, args, result, agent_id, session_id, reasoning=None):
     entry = {
@@ -175,10 +185,17 @@ What changed, and why each part earns its place:
   entry attributable and correlatable (IDN-02); `result_summary` captures shape (row
   count, byte size) even where the raw payload is not stored, which is often enough to
   spot an anomalous read.
-- **Field-level redaction, not blanket suppression.** Sensitive argument keys are hashed,
-  not dropped — an investigator can still confirm *whether* a given secret value was used
-  by comparing hashes, without the log ever holding the value itself. Everything else
-  stays in full, which is what the earlier incident overcorrected away from.
+- **Field-level redaction, not blanket suppression, with a keyed HMAC instead of an
+  unsalted hash.** Sensitive argument keys are redacted at any nesting depth. An unsalted
+  SHA-256 of an SSN or card number is not redaction: the value space is small enough to
+  brute-force offline in minutes. HMAC-SHA256 with a key held outside the log store (and
+  outside the agent's runtime) still lets an investigator confirm *whether* a given secret
+  value was used by comparing markers, without the log ever holding the value or making
+  offline guessing practical. Rotate the key per retention epoch so markers cannot be
+  correlated across epochs. The tradeoff is key management: if the key leaks, low-entropy
+  values are guessable again. If equality checks are not needed, dropping sensitive values
+  entirely and logging only the key name and value type is stronger and simpler. Everything
+  else stays in full, which is what the earlier incident overcorrected away from.
 - **`reasoning` captured when available.** Optional, but if the agent platform exposes a
   planning or rationale field, it is logged — this is the field most likely to reveal an
   injected instruction as the cause of an odd tool call.

@@ -132,17 +132,40 @@ What changed:
 known, do not accept a target at all:
 
 ```python
+import re
+from typing import Literal
+from urllib.parse import urljoin, urlparse
+
 DOCS = {"python": "https://docs.python.org/3/", "mdn": "https://developer.mozilla.org/"}
 
 @tool
 def fetch_documentation(source: Literal["python", "mdn"], path: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9/_.-]{0,200}", path):
+    if not path or path.startswith("/") or "\\" in path:
         raise ToolError("invalid path")
-    return _get(urljoin(DOCS[source], path))
+    if not re.fullmatch(r"[A-Za-z0-9/_.-]{1,200}", path):
+        raise ToolError("invalid path")
+    if any(part == ".." for part in path.split("/")):
+        raise ToolError("invalid path")
+
+    base = DOCS[source]
+    joined = urljoin(base, path)
+    target = urlparse(joined)
+    expected = urlparse(base)
+    base_path = expected.path if expected.path.endswith("/") else expected.path + "/"
+
+    # Re-check the result after urljoin, not just the raw path argument.
+    if target.scheme != expected.scheme or target.hostname != expected.hostname:
+        raise ToolError("invalid path")
+    if not target.path.startswith(base_path):
+        raise ToolError("invalid path")
+    return _get(joined)
 ```
 
-An enum cannot be traversed. Prefer this shape wherever the target set is enumerable —
-it converts a validation problem into a type problem.
+An enum cannot be traversed. The path is restricted, and the final URL is checked after
+joining: same scheme, same host, and still under the source's base path. Together those
+checks reject `//host`, `..` segments, backslashes, an empty path, and a leading slash.
+Prefer this shape wherever the target set is enumerable — it converts a validation
+problem into a type problem.
 
 ---
 
