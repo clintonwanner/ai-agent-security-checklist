@@ -132,42 +132,76 @@ async def request_approval(tool: str, args: dict, rationale: str) -> Approval:
 explanation is demoted to a caption:
 
 ```python
+import hashlib
+
+FIRST_APPROVER = "support-lead"
+SECOND_APPROVER = "security-reviewer"
+
+def _filter_hash(filter_expr: str) -> str:
+    return hashlib.sha256(filter_expr.encode()).hexdigest()
+
 async def request_approval(tool: str, args: dict, rationale: str) -> Approval:
-    if tool == "bulk_delete_records":
-        matched = await db.count_matching(args["filter"])       # computed, not asserted
-        sample = await db.sample_matching(args["filter"], n=5)   # concrete rows, not a summary
+    if tool != "bulk_delete_records":
+        raise ToolError(f"no approval renderer for tool {tool}")
+    if type(args) is not dict or set(args) != {"filter"}:
+        raise ToolError("bulk_delete_records accepts only filter")
+    filter_expr = args["filter"]        # frozen before any await
+    if not isinstance(filter_expr, str) or not filter_expr:
+        raise ToolError("filter must be a non-empty string")
+    async with db.snapshot() as snap:
+        matched = await snap.count_matching(filter_expr)
+        sample = await snap.sample_matching(filter_expr, n=5)
 
-        if matched > BULK_ACTION_REVIEW_THRESHOLD:
-            escalate_to = SECOND_APPROVER  # large blast radius gets a second, distinct human
+    required_approvers = [FIRST_APPROVER]
+    if matched > BULK_ACTION_REVIEW_THRESHOLD:
+        required_approvers.append(SECOND_APPROVER)
+    if len(set(required_approvers)) != len(required_approvers):
+        raise ToolError("approval roles must be distinct")
 
-        message = render_approval_card(
-            action="DELETE",
-            resource="records",
-            affected_count=matched,          # the number the human actually needs
-            sample_rows=sample,               # ground truth, not the agent's account of it
-            filter_expr=args["filter"],       # the literal query, unedited
-            agent_rationale=rationale,        # shown, but labeled and secondary
-        )
-        return await approvals.post(
-            message,
-            buttons=["Approve", "Deny"],
-            require_second_approver=matched > BULK_ACTION_REVIEW_THRESHOLD,
-            timeout=APPROVAL_TIMEOUT,          # expiry below denies, see HIL-01
-        )
+    message = render_approval_card(
+        action="DELETE",
+        resource="records",
+        affected_count=matched,          # computed in one snapshot, not asserted
+        sample_rows=sample,               # concrete rows, not a summary
+        filter_expr=filter_expr,          # the literal query, unedited
+        filter_hash=_filter_hash(filter_expr),
+        agent_rationale=rationale,        # shown, but labeled and secondary
+        required_approvers=required_approvers,
+    )
+    return await approvals.post(
+        message,
+        buttons=["Approve", "Deny"],
+        tool=tool,
+        filter_hash=_filter_hash(filter_expr),
+        snapshot_count=matched,
+        required_approvers=required_approvers,
+        require_second_approver=len(required_approvers) > 1,
+        timeout=APPROVAL_TIMEOUT,          # expiry below denies, see HIL-01
+    )
 ```
 
 What changed, and why each part earns its place:
 
-- **`affected_count` and `sample_rows` come from the database, computed against the actual
-  filter the tool will execute** — not from the model describing what it thinks the filter
-  does. This is the field that would have stopped the failure scenario.
-- **The literal filter expression is shown, unedited.** A human who reads SQL or a query DSL
-  can catch `last_login IS NULL` in a way they cannot catch "stale accounts."
+- **Unsupported tools and unknown arguments raise `ToolError`.** The function no
+  longer accepts any tool and silently returns `None` for the ones it does not render, and
+  `bulk_delete_records` accepts only a string `filter`. The approver sees the complete
+  validated argument set instead of a filter with hidden extras such as `cascade` or
+  `tenant`.
+- **`affected_count` and `sample_rows` come from the database, computed against a frozen
+  copy of the actual filter** inside one read snapshot, not from the model describing what
+  it thinks the filter does. This is the field that would have stopped the failure scenario.
+- **The literal filter expression is shown, unedited, together with its hash.** A human who
+  reads SQL or a query DSL can catch `last_login IS NULL` in a way they cannot catch "stale
+  accounts." The count and sample are still a point-in-time view: the executor must re-count
+  immediately before deleting and refuse to run, or request new approval, if the result set
+  changed. HIL-01's execution example does not implement that re-count, so it must be
+  added at the execution layer; this example shows only the request side.
 - **The model's rationale is still shown, but labeled and positioned after the facts,** so
   it functions as context, not as the thing being evaluated.
-- **A size threshold escalates to a second approver.** This keeps the routine case fast
-  while making the rare high-blast-radius case harder to wave through — the interface makes
-  the dangerous path require more effort, not less.
+- **A size threshold escalates to explicit, distinct approvers.** The request lists
+  `required_approvers` and checks that the second approver role is different from the first,
+  so the escalation is wired through instead of being a dead local variable. This keeps the
+  routine case fast while making the rare high-blast-radius case harder to wave through.
 - **Timeout still fails closed,** consistent with HIL-01; a meaningful gate that fails open
   under time pressure is not meaningful.
 

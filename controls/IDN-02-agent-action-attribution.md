@@ -128,9 +128,13 @@ the downstream service actually logs, not just in the request payload:
 
 ```python
 import boto3
+from botocore.config import Config
 
 session = boto3.Session(profile_name="agent-review-bot")
-s3 = session.client("s3")
+user_agent_extra = (
+    f"agent-session={run_id} agent-task=review-and-fix on-behalf-of=pr:{pr_number}"
+)
+s3 = session.client("s3", config=Config(user_agent_extra=user_agent_extra))
 
 s3.put_object(
     Bucket="build-artifacts",
@@ -141,8 +145,6 @@ s3.put_object(
         "agent-task": "review-and-fix",
         "on-behalf-of": f"pr:{pr_number}",
     },
-    # Also set on the client via a custom user-agent suffix so it lands
-    # in CloudTrail's userAgent field even for calls that ignore Metadata.
 )
 ```
 
@@ -153,9 +155,14 @@ What changed, and why each part earns its place:
   "the bot did something" into "this specific run did this specific thing."
 - **`On-Behalf-Of`.** Names the human or triggering event, not just the agent. Attribution
   usually needs to answer "whose request was this," not only "which bot."
-- **Written into the commit trailer and object metadata, not just an internal log.** Both
-  are fields the downstream system (`git log`, S3 object metadata, CloudTrail) persists and
-  a reviewer can query without access to the agent platform at all.
+- **Written into the commit trailer, S3 object metadata, and the client user-agent
+  suffix, not just an internal log.** Git trailers and S3 object metadata are persisted by
+  the downstream system and can be queried without access to the agent platform. S3 object
+  metadata does not appear in CloudTrail S3 data events, so the client is also configured
+  with `Config(user_agent_extra=...)`; CloudTrail records that suffix in the event's
+  `userAgent` field for every call made through the client. A downstream system that
+  receives the user agent must still persist or forward it to its own audit log, and
+  callers must keep the embedded values short and sanitized.
 - **`Triggered-By`.** Distinguishes "a human asked for this" from "the agent decided this
   on its own from an automated signal" — relevant when the automated signal turns out to
   have been attacker-controlled.

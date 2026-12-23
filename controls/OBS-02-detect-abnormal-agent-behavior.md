@@ -80,7 +80,8 @@ responder to dismiss the next one too.
    an off-hour, call a tool far more times than the baseline allows, request a volume of
    data well outside the norm, trigger repeated `HIL-01` denials, and submit content
    through an `INP-01`-classified channel that sets `injection_suspected`. Confirm each
-   produces a real alert to a real destination, not just a log line.
+   produces a real alert to a real destination, not just a log line. Start a new session
+   as the same user and confirm the user and tenant aggregate counters still apply.
 4. **Check ownership.** For each alert type, find the named person or rotation
    responsible for responding, and the expected response time. An alert with no owner is
    decoration.
@@ -136,31 +137,45 @@ weekly_call_count = db.query(
 **Hardened** — explicit, session-scoped rules evaluated in near real time:
 
 ```yaml
-# alert-rules.yaml
+# tool_calls is OBS-01's log, hil_denials is HIL-01's event store, and
+# ingestion_events is INP-01's parsed output store.
 rules:
   - name: session-call-volume-spike
-    description: >
-      More tool calls in one session than any legitimate task requires.
-      Catches loop-driven exfiltration and runaway agent behavior.
     signal: count(tool_calls) WHERE session_id = $session GROUP BY session_id
     window: 1h
     threshold: 200
     severity: high
     notify: [oncall-security]
 
+  - name: user-call-volume-spike
+    signal: count(tool_calls) WHERE user_id = $user GROUP BY user_id
+    window: 1h
+    threshold: 600
+    severity: high
+    notify: [oncall-security]
+
+  - name: tenant-daily-volume-spike
+    signal: count(tool_calls) WHERE tenant_id = $tenant GROUP BY tenant_id
+    window: 24h
+    threshold: 5000
+    severity: high
+    notify: [oncall-security]
+
+  - name: global-hourly-volume-spike
+    signal: count(tool_calls) WHERE ts > now() - interval '1 hour'
+    threshold: 20000
+    severity: high
+    notify: [oncall-security]
+
   - name: off-hours-activity
-    description: Agent activity outside its defined operating window.
     signal: tool_calls WHERE hour(ts) NOT BETWEEN 07:00 AND 20:00 (org tz)
     threshold: 1
     severity: medium
     notify: [oncall-security]
-    exceptions: [scheduled-batch-agents]   # explicit allowlist, reviewed quarterly
+    exceptions: [scheduled-batch-agent]  # matched on agent_id; reviewed quarterly
 
   - name: unexpected-tool-sequence
-    description: >
-      Tool called without its normal predecessor, e.g. a write tool called
-      without the read/confirm step that precedes it in every known-good trace.
-    signal: sequence_match(session_id, expected_sequences["support-triage"])
+    signal: sequence_match(session_id, tool, expected_sequences["support-triage"])
     threshold: 1 deviation
     severity: high
     notify: [oncall-security]
@@ -173,7 +188,7 @@ rules:
     notify: [oncall-security]
 
   - name: injection-suspected-flag
-    signal: tool_calls WHERE metadata.injection_suspected = true
+    signal: ingestion_events WHERE injection_suspected = true
     threshold: 1
     severity: high
     notify: [oncall-security, on-call-eng]
@@ -189,27 +204,41 @@ def evaluate_session_volume(session_id: str, window_hours: int = 1) -> None:
             detail=f"{count} calls in {window_hours}h, threshold {SESSION_VOLUME_THRESHOLD}",
             severity="high",
         )
+
+def evaluate_user_volume(user_id: str, window_hours: int = 1) -> None:
+    count = count_user_tool_calls(user_id, since=hours_ago(window_hours))
+    if count > USER_VOLUME_THRESHOLD:
+        raise_alert(
+            rule="user-call-volume-spike",
+            user_id=user_id,
+            detail=f"{count} calls in {window_hours}h, threshold {USER_VOLUME_THRESHOLD}",
+            severity="high",
+        )
 ```
 
 What changed, and why each part earns its place:
 
-- **Session-scoped, not aggregate.** The failure scenario's spike was invisible in a
-  weekly total and would have tripped the session-scoped rule in minutes. Aggregates hide
-  exactly the concentrated bursts that matter.
+- **Every rule reads fields a control actually writes.** `tool_calls` is the OBS-01
+  entry, which carries `session_id`, authenticated `user_id` and `tenant_id`, `tool`,
+  and `ts`. `hil_denials` is written by HIL-01 on each refusal with `session_id`,
+  `tool`, and `reason`. `ingestion_events.injection_suspected` is written by INP-01's
+  parsed output. Any rule whose field has no writer is removed, not documented.
+- **Session-scoped volume catches bursts; user, tenant, and global rules close the reset
+  gap.** Counters reset when an attacker opens a new session, so the authenticated user,
+  tenant, and global ceilings keep counting across sessions. Thresholds are illustrative;
+  tune them to real baselines.
 - **Explicit thresholds a human chose and can explain**, not a learned model's score.
-  Every rule here is a one-sentence justification away from being defensible to an
-  auditor or a skeptical teammate.
-- **`unexpected-tool-sequence`** encodes the expected-order knowledge a rules-based
-  approach can hold onto but a generic anomaly model would need enormous data to learn on
-  its own.
-- **`injection-suspected-flag`** wires directly into INP-01's classification output. A
-  flag that goes nowhere is not a control; this is the step that makes it one.
-- **`exceptions` list, explicit and reviewed.** Off-hours batch agents are real and
-  legitimate; naming them explicitly avoids the tempting shortcut of loosening the whole
-  rule to accommodate one case, which is how thresholds erode into uselessness.
+- **`unexpected-tool-sequence` reads `session_id` and `tool` from the same OBS-01 log**
+  and encodes expected order that a generic anomaly model would need much more data to
+  learn. The two Python functions above are runnable evaluators for the session and user
+  rules; the other rules are definitions against the same stores.
+- **`injection-suspected-flag` treats the model's flag as one weak signal**, because
+  attacker-controlled text can suppress the model's classification; it is not a boundary
+  or proof.
+- **`exceptions` are explicit, reviewed, and matched against `agent_id` from OBS-01**,
+  so a legitimate off-hours batch agent does not loosen the whole rule.
 - **Named `notify` targets per rule**, not one shared inbox. Ties directly to the
-  ownership check in "How to test" — an alert with no destination-with-an-owner does not
-  count.
+  ownership check in "How to test"; an alert with no owned destination does not count.
 
 ---
 

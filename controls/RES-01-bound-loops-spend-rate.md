@@ -125,75 +125,141 @@ def run_task(task):
         task.update(result)
 ```
 
-**Hardened** — iteration, cost, and rate limits enforced at the loop boundary, with
-non-retryable failures classified explicitly:
+**Hardened**: iteration, cost, and write-rate limits enforced at the loop boundary
+for the task, session, tenant, and globally, with reservations and a fail-closed kill
+switch:
 
 ```python
-import time
+import math, time
+MAX_STEPS, MAX_COST_USD, MAX_WRITE_CALLS_PER_MIN = 25, 2.00, 10
+COST_LIMITS = (MAX_COST_USD, 10.00, 100.00, 1000.00)
+STEP_LIMITS = (MAX_STEPS, 100, 500, 2000)
+WRITE_LIMITS = (MAX_WRITE_CALLS_PER_MIN, 20, 60, 200)
 
-MAX_STEPS = 25
-MAX_COST_USD = 2.00
-MAX_WRITE_CALLS_PER_MIN = 10
+class BudgetExceeded(Exception): pass
+class KillSwitchTripped(Exception): pass
 
-class BudgetExceeded(Exception):
-    pass
-
-def run_task(task, budget):
-    step_count = 0
-    write_calls = []
-
-    while not task.done:
-        step_count += 1
-        if step_count > MAX_STEPS:
-            raise BudgetExceeded(f"task {task.id}: iteration cap ({MAX_STEPS}) hit")
-
-        if budget.spent_usd >= MAX_COST_USD:
-            raise BudgetExceeded(f"task {task.id}: cost cap (${MAX_COST_USD}) hit")
-
-        step = agent.next_step(task)
-        budget.spent_usd += step.estimated_cost_usd
-
-        if step.is_write:
-            now = time.monotonic()
-            write_calls[:] = [t for t in write_calls if now - t < 60]
-            if len(write_calls) >= MAX_WRITE_CALLS_PER_MIN:
-                raise BudgetExceeded(f"task {task.id}: write rate limit hit")
-            write_calls.append(now)
-
-        result = execute_once(step)
-
-        if result.failed and not result.is_retryable:
-            # e.g. 403, 404, validation error — retrying cannot change the outcome
-            task.fail(reason=result.error)
-            return
-
-        task.update(result)
-
-    audit_log.record(task.id, step_count, budget.spent_usd)
+# UsageStore interface: take_step, reserve_cost, reconcile_cost, over_cost_limit,
+# take_write_slot(keys, limits, now), spent. Working store: tests/helpers.py.
+def _keys(task, session, daily=True):
+    base = (f"task:{task.id}", f"session:{session.session_id}", f"tenant:{session.tenant_id}")
+    if not daily: return (*base, "global")
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    return (*base[:2], f"{base[2]}:{day}", f"global:{day}")
+def kill_switch_engaged(session):
+    try:
+        state = kill_switch_source.read()
+    except Exception as exc:
+        raise KillSwitchTripped("kill switch unreadable") from exc
+    if not isinstance(state, dict) or not isinstance(state.get("global"), bool):
+        raise KillSwitchTripped("kill switch invalid")
+    tenants = state.get("by_tenant", {})
+    value = tenants.get(session.tenant_id, False) if isinstance(tenants, dict) else None
+    if not isinstance(value, bool):
+        raise KillSwitchTripped("kill switch invalid")
+    return state["global"] or value
+def _cost(value, label):
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        cost = float(value)
+    except (TypeError, ValueError):
+        raise BudgetExceeded(f"invalid {label}") from None
+    if not math.isfinite(cost) or cost < 0:
+        raise BudgetExceeded(f"invalid {label}")
+    return cost
+def run_task(task, session, store):
+    keys, write_keys = _keys(task, session), _keys(task, session, daily=False)
+    steps, outcome = 0, "error"
+    try:
+        while not task.done:
+            steps += 1
+            if kill_switch_engaged(session):
+                raise KillSwitchTripped(f"task {task.id}: kill switch")
+            if not store.take_step(keys, STEP_LIMITS):
+                raise BudgetExceeded(f"task {task.id}: step cap")
+            step = agent.next_step(task)
+            estimate = _cost(step.estimated_cost_usd, "estimate")
+            if step.is_write and not store.take_write_slot(
+                    write_keys, WRITE_LIMITS, time.monotonic()):
+                raise BudgetExceeded(f"task {task.id}: write rate")
+            if not store.reserve_cost(keys, COST_LIMITS, estimate):
+                raise BudgetExceeded(f"task {task.id}: cost cap")
+            started, charged, settled = False, estimate, False
+            try:
+                if kill_switch_engaged(session):
+                    raise KillSwitchTripped(f"task {task.id}: kill switch")
+                started = True
+                result = execute_once(step)
+                raw = getattr(result, "actual_cost_usd", None)
+                actual = estimate if raw is None else _cost(raw, "actual cost")
+                charged = actual
+                store.reconcile_cost(keys, estimate, actual)
+                settled = True
+            finally:
+                if not settled:  # release if never ran; keep estimate otherwise
+                    store.reconcile_cost(keys, estimate, charged if started else 0.0)
+            if store.over_cost_limit(keys, COST_LIMITS):
+                raise BudgetExceeded(f"task {task.id}: cost cap after actual")
+            if result.failed and not result.is_retryable:
+                outcome = "failed"
+                task.fail(reason=result.error)
+                return
+            task.update(result)
+        outcome = "completed"
+    except BudgetExceeded:
+        outcome = "limit"
+        raise
+    except KillSwitchTripped:
+        outcome = "kill-switch"
+        raise
+    finally:
+        audit_log.record(task.id, steps, store.spent(keys[0]), outcome)
 ```
 
 ```yaml
-# kill-switch config — checked at the top of every loop iteration, not just on startup
 kill_switch:
   global: false
-  by_tenant:
-    acme-corp: false
-  check_interval_seconds: 5
+  by_tenant: {}
   last_tested: "2026-07-01"
 ```
 
 What changed, and why each part earns its place:
 
-- **`MAX_STEPS` and `MAX_COST_USD` are checked every iteration, not once at the start.**
-  A cap read only at task creation cannot stop a task that goes over budget mid-run.
-- **Failures are classified as retryable or not.** A 403 is not a network blip; retrying it
-  is pure waste. This single change would have stopped the failure scenario above at the
+- **Cost is reserved before the call and settled on every exit.** The loop refuses a
+  step when `spent + estimate` exceeds any of the task, session, tenant, or global limit,
+  then reserves the estimate before executing. A call that never ran has its reservation
+  released. A call that ran with a known actual cost is reconciled to that cost. A call
+  that failed or returned no valid actual cost keeps the estimate as its charge, and an
+  invalid actual cost still raises `BudgetExceeded`. If the actual cost pushes a scope
+  over its limit, the loop raises even on the final step. Without the reservation a
+  100-dollar estimate could run against a 2-dollar cap and overshoot.
+- **Invalid estimates are rejected before accounting.** A negative, NaN, infinite, or
+  non-numeric estimate raises instead of corrupting shared totals; negative, NaN,
+  infinite, or non-numeric actual costs raise too, with the estimate retained as the
+  charge because the call already ran.
+- **Counters are shared, and the store is a short interface over one transactional
+  backend.** Opening a new task or session shares the session, tenant, and global counters
+  through atomic check-and-increment operations; a working in-memory store lives in
+  `tests/helpers.py`, and production must use one shared transactional store so
+  concurrent workers cannot both pass a check. Tenant and global budgets start again each
+  UTC day, while write-rate keys carry no day so a write window does not reset at
+  midnight. `time.monotonic()` is only comparable inside one process; a store shared by
+  several hosts must use its own server clock for the write window.
+- **Failures are classified as retryable or not.** A 403 is not a network blip; retrying
+  it is pure waste. This single change would have stopped the failure scenario at the
   first retry.
-- **The write-call rate limit is separate from the cost budget.** A loop can be cheap in
-  tokens and still hammer a downstream system fast enough to trip its own defenses.
-- **The kill switch is polled inside the loop, at a defined interval, not just checked
-  before a task starts.** A switch that only prevents new tasks does not stop one already
-  running — which is the scenario where you need it most.
+- **Write rate limits are separate and apply across tasks per session, tenant, and
+  globally.** A cheap loop can still hammer a downstream system, and a fresh task cannot
+  bypass the shared write window, including across UTC midnight.
+- **The kill switch is read on every pass and again before dispatch, and fails closed.**
+  A missing, unreadable, or malformed config raises `KillSwitchTripped` and stops the
+  task instead of assuming it is off. A switch that only prevents new tasks does not stop
+  one already running, and a trip before dispatch releases the reservation.
+- **Audit recording happens on the way out, including error, limit, and kill-switch
+  stops.** The record carries the charged spend, including the estimate retained for a
+  call whose real cost is unknown, instead of losing cap-hit evidence when an exception
+  propagates.
 - **`last_tested` is a field, not a comment.** An untested kill switch is a belief, not a
   control.
 
