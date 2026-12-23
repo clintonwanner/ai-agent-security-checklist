@@ -132,17 +132,55 @@ What changed:
 known, do not accept a target at all:
 
 ```python
+import re
+from typing import Literal
+from urllib.parse import urljoin, urlparse
+import requests
+
 DOCS = {"python": "https://docs.python.org/3/", "mdn": "https://developer.mozilla.org/"}
+MAX_CHARS = 50_000
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+def _get(url: str) -> str:
+    # Refuse redirects: an allowlisted host returning a 302 to another host
+    # must not become a second, unchecked fetch.
+    resp = requests.get(url, timeout=10, allow_redirects=False)
+    if resp.status_code in REDIRECT_STATUSES:
+        raise ToolError("redirect refused")
+    if resp.status_code != 200:
+        raise ToolError("fetch failed")
+    return resp.text[:MAX_CHARS]
 
 @tool
 def fetch_documentation(source: Literal["python", "mdn"], path: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9/_.-]{0,200}", path):
+    if not path or path.startswith("/") or "\\" in path:
         raise ToolError("invalid path")
-    return _get(urljoin(DOCS[source], path))
+    if not re.fullmatch(r"[A-Za-z0-9/_.-]{1,200}", path):
+        raise ToolError("invalid path")
+    if any(part == ".." for part in path.split("/")):
+        raise ToolError("invalid path")
+
+    base = DOCS[source]
+    joined = urljoin(base, path)
+    target = urlparse(joined)
+    expected = urlparse(base)
+    base_path = expected.path if expected.path.endswith("/") else expected.path + "/"
+
+    # Re-check the result after urljoin, not just the raw path argument.
+    if target.scheme != expected.scheme or target.hostname != expected.hostname:
+        raise ToolError("invalid path")
+    if not target.path.startswith(base_path):
+        raise ToolError("invalid path")
+    return _get(joined)
 ```
 
-An enum cannot be traversed. Prefer this shape wherever the target set is enumerable —
-it converts a validation problem into a type problem.
+An enum cannot be traversed. The path is restricted, and the final URL is checked after
+joining: same scheme, same host, and still under the source's base path. Together those
+checks reject `//host`, `..` segments, backslashes, an empty path, and a leading slash.
+The fetch itself sets `allow_redirects=False` and refuses any 3xx status, so an
+allowlisted host cannot redirect the request to an unchecked target. Prefer this shape
+wherever the target set is enumerable; it converts a validation problem into a type
+problem.
 
 ---
 

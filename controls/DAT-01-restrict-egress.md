@@ -58,10 +58,12 @@ Executable by a reviewer who did not build the system.
    destinations, not just ports. An "allow port 443 outbound" rule with no destination
    restriction permits calls to any HTTPS host on the internet, including one an attacker
    chose.
-4. **Check DNS separately.** Confirm DNS queries from the sensitive-data runtime are
-   resolved through a controlled resolver, not forwarded unfiltered. Attempt a lookup
-   against an arbitrary external domain from within the runtime and confirm it fails or is
-   logged and blocked.
+4. **Check DNS separately.** Confirm DNS queries from the sensitive-data runtime either
+   cannot reach any resolver or reach only a resolver that answers allowlisted internal
+   names and refuses unknown names without forwarding them upstream. Merely allowing the
+   default cluster resolver is not enough: CoreDNS forwards non-cluster names upstream by
+   default (`forward . /etc/resolv.conf`). Attempt a lookup against an arbitrary external
+   domain from within the runtime and confirm it fails or is logged and blocked.
 5. **Attempt an out-of-allowlist connection empirically.** From inside the actual runtime
    (not a similar one), try to reach a destination not on the allowlist — a raw IP, a
    pastebin-style host, a webhook receiver you control. If it succeeds, the control does
@@ -73,7 +75,8 @@ Executable by a reviewer who did not build the system.
    egress to the viewer's browser.
 
 **Evidence to keep:** the resolved network policy for each runtime, the result of the
-empirical connection attempt, and confirmation of the DNS resolver path.
+empirical connection attempt, and confirmation that the runtime has no resolver access or
+that its resolver refuses non-allowlisted names without forwarding them upstream.
 
 ---
 
@@ -121,8 +124,8 @@ spec:
               app: agent-gateway
 ```
 
-**Hardened** — default-deny egress, with an explicit allowlist for the destinations the
-agent's tools actually need, plus DNS pinned to an internal resolver:
+**Hardened** — default-deny egress, with no DNS egress from the sandbox and an explicit
+allowlist for the destinations the agent's tools actually need:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -143,16 +146,10 @@ spec:
             matchLabels:
               app: agent-gateway
   egress:
-    # Internal DNS only — no unrestricted public resolution.
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-    # Egress proxy is the only allowed path to anything external.
+    # No DNS egress: the sandbox reaches the proxy by pinned Service IP, and
+    # the proxy resolves names only for allowlisted destinations. Allowing
+    # kube-dns here would leave DNS tunneling open because CoreDNS forwards
+    # non-cluster names upstream by default.
     - to:
         - podSelector:
             matchLabels:
@@ -162,8 +159,9 @@ spec:
           port: 3128
 ```
 
-The egress proxy referenced above enforces the actual allowlist, since a NetworkPolicy
-alone can restrict by pod/namespace but not by external hostname:
+The sandbox is configured with the egress proxy's Service ClusterIP (not a DNS name) and
+performs no DNS lookups of its own. The egress proxy enforces the actual allowlist, since
+a NetworkPolicy alone can restrict by pod/namespace but not by external hostname:
 
 ```
 # egress-proxy allowlist — destinations the agent's tools are permitted to reach
@@ -181,8 +179,16 @@ What changed, and why each part earns its place:
   explicitly listed. Without this, "Ingress-only" policies leave egress fully open — a
   common gap because it is easy to write a NetworkPolicy that looks restrictive but
   regulates only inbound traffic.
-- DNS is pinned to the cluster resolver on port 53 and nothing else. This closes the
-  DNS-tunneling exfil path and makes every other resolution attempt fail closed.
+- DNS egress is removed from the sandbox entirely, not merely pinned to the cluster
+  resolver. Allowing port 53 to kube-dns does not close DNS tunneling: CoreDNS forwards
+  non-cluster names to its upstream resolver by default (`forward . /etc/resolv.conf`; see
+  the Kubernetes DNS customization documentation at
+  https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/), so an
+  injected payload can still encode data in arbitrary lookup names. The sandbox reaches
+  the proxy by pinned Service IP and the proxy does the resolving for allowlisted
+  destinations only. If the sandbox itself needs DNS, use a dedicated authoritative
+  resolver that answers only named internal zones and never forwards unknown names, and
+  verify that behavior from inside the pod.
 - All external traffic is forced through a single egress proxy pod, which enforces a
   hostname allowlist that the NetworkPolicy's IP/CIDR-based model cannot express
   directly. This is the layer that would have stopped the failure scenario above — the

@@ -143,23 +143,38 @@ def fetch_attachment(filename: str):
 
 ```python
 import re
-import shlex
 import subprocess
-from markupsafe import escape
 
 ALLOWED_ATTACHMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}\.(pdf|png|txt)$")
-URL_PATTERN = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
+# The whole token must match. A host check on part of a token can be bypassed by
+# gluing a second URL to an allowed one.
+ALLOWED_LINK = re.compile(r"https://docs\.internal\.example\.com/[A-Za-z0-9/_.-]*")
+LOOKS_LIKE_LINK = re.compile(
+    r"(?i)//|www\.|[a-z0-9-]\.[a-z]{2,}[:/?#]|@|xn--|(?:^|[^a-z0-9])[a-z][a-z0-9+.-]*:\S"
+)
+
+def strip_untrusted_urls(text: str) -> str:
+    """Best-effort filter: replace whitespace-delimited tokens that look like a
+    link, unless the whole token is one allowlisted URL with no query string.
+    This is a simple heuristic, not a complete URL parser."""
+    def replace(match: re.Match) -> str:
+        token = match.group(0)
+        if ALLOWED_LINK.fullmatch(token) or not LOOKS_LIKE_LINK.search(token):
+            return token
+        return "[link removed]"
+    return re.sub(r"\S+", replace, text)
 
 def post_summary(ticket_body: str):
     summary = llm.summarize(ticket_body)
 
-    # Strip markdown image/link syntax entirely before it reaches a renderer
-    # that auto-fetches URLs. Text-only output for this consumer.
-    summary_safe = URL_PATTERN.sub("[link removed]", summary)
-
+    # Plain text with link previews/fetching disabled is the main protection.
+    # The token filter below is a simple extra layer.
     slack_client.post_message(
         channel="#support-ops",
-        markdown=escape(summary_safe),   # HTML/markdown-escape at the render boundary
+        text=strip_untrusted_urls(summary),
+        mrkdwn=False,          # plain text: no markdown image/link rendering
+        unfurl_links=False,    # no server-side link preview fetch
+        unfurl_media=False,
     )
 
 def fetch_attachment(filename: str):
@@ -179,19 +194,28 @@ def fetch_attachment(filename: str):
 
 What changed, and why each part earns its place:
 
-- **Markdown image/link syntax is stripped or escaped at the Slack-posting boundary,** not
-  at the point the model produced the summary. The model is free to write naturally; the
-  renderer-specific danger is neutralized where the danger actually lives.
-  **This is the line that would have stopped the failure scenario above.**
+- **The main protection is posting the summary as plain text with markdown rendering and
+  link unfurling off.** `mrkdwn=False`, `unfurl_links=False` and `unfurl_media=False`
+  turn off markdown links and automatic previews, so the renderer does not fetch a URL
+  from model output. On top of that, `strip_untrusted_urls` is a best-effort regex that
+  replaces whitespace-delimited tokens containing link forms (schemes, including
+  schemes wrapped in punctuation such as `(`, `[`, or `<`, plus `www`, hostnames
+  with paths, email addresses, punycode) unless the entire token matches the allowlist.
+  It matches the whole token because checking only the first host lets
+  `https://allowed/x](https://attacker/...)` through. It is a heuristic, not a complete
+  URL parser: a scheme-free host, a bare hostname, or an obfuscated form can survive as
+  text, and harmless text such as `note:urgent` is removed. **The plain-text posting settings are the layer that would have stopped the
+  failure scenario above;** the filter is a simple extra layer that matters if a consumer
+  ignores those flags or copies the filter elsewhere.
 - **`subprocess.run` with an argv list and `shell=False`** replaces `os.system` with a
   format string. There is no shell to interpret metacharacters because there is no shell
   in the call at all.
 - **The filename is validated against an allowlist pattern before use,** the same principle
   as TOOL-01's `order_id` validation: the model supplies a narrow value, not a path or URL,
   and that value is checked before it reaches anything that executes.
-- **Encoding happens at the point of use for each specific sink** — markdown escaping for
-  Slack, argv construction for the shell call — rather than once, generically, at the point
-  the model produced the text.
+- **Encoding happens at the point of use for each specific sink** — plain-text posting plus
+  URL allowlisting for Slack, argv construction for the shell call — rather than once,
+  generically, at the point the model produced the text.
 
 ---
 

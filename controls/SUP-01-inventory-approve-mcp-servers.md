@@ -127,8 +127,9 @@ approved them:
 }
 ```
 
-**Hardened** — pinned, sourced from a reviewed inventory, with integrity checked at
-startup:
+**Hardened** — exact version in `package.json`, integrity hash in a committed
+`package-lock.json` enforced by `npm ci`, and a runtime config that launches only locally
+installed binaries:
 
 ```yaml
 # mcp-inventory.yaml — the approved list; PR-reviewed, one entry per server
@@ -137,7 +138,7 @@ servers:
     type: third-party
     source: "npm:some-ticketing-mcp"
     version: "2.4.1"           # exact version, not a range
-    integrity: "sha512-9fK3..."  # verified against npm's published hash
+    integrity: "sha512-<sha512 of reviewed 2.4.1 tarball>"  # must match package-lock.json
     approved_by: "sec-review-2026-06-12"
     scopes_granted: ["tickets:read", "tickets:comment"]
     last_reviewed: "2026-06-12"
@@ -153,23 +154,68 @@ servers:
 
 ```json
 {
-  "mcpServers": {
-    "ticketing": {
-      "command": "npx",
-      "args": ["-y", "some-ticketing-mcp@2.4.1", "--integrity", "sha512-9fK3..."]
-    },
-    "internal-search": {
-      "url": "https://mcp.internal.example.com/search",
-      "commit": "a1b2c3d4"
+  "name": "agent-mcp-runtime",
+  "private": true,
+  "dependencies": {
+    "some-ticketing-mcp": "2.4.1"
+  }
+}
+```
+
+```json
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/some-ticketing-mcp": {
+      "version": "2.4.1",
+      "resolved": "https://registry.npmjs.org/some-ticketing-mcp/-/some-ticketing-mcp-2.4.1.tgz",
+      "integrity": "sha512-<sha512 of reviewed 2.4.1 tarball>",
+      "bin": { "some-ticketing-mcp": "dist/server.js" }
     }
   }
 }
 ```
 
+The block above is a `package-lock.json` excerpt; the committed lockfile is generated when
+`some-ticketing-mcp@2.4.1` is reviewed and must match the inventory entry. Install exactly
+that lockfile and run the installed binary — never fetch the package at agent startup:
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund   # installs the lockfile and verifies each integrity hash
+exec node_modules/.bin/some-ticketing-mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "ticketing": {
+      "command": "/opt/agent-mcp/node_modules/.bin/some-ticketing-mcp",
+      "args": []
+    },
+    "internal-search": {
+      "command": "/opt/agent-mcp/internal-search-mcp/bin/server",
+      "args": []
+    }
+  }
+}
+```
+
+The internal-search checkout at `/opt/agent-mcp/internal-search-mcp` is built from the
+reviewed commit `a1b2c3d4` and verified at image build time.
+
 What changed, and why each part earns its place:
 
-- `@latest` → `@2.4.1` with an integrity hash. The version that was reviewed is the version
-  that runs. A new release from the maintainer does nothing until someone re-pins it.
+- `@latest` → exact `2.4.1` with the integrity hash in a committed `package-lock.json`.
+  `npm ci` installs exactly the lockfile and verifies each package tarball's integrity hash
+  before installing, so a new release or a registry serving different bytes for `2.4.1`
+  fails the install. `npx --integrity` is not an npm option: `npx` does not verify package
+  hashes, and it passes an unknown `--integrity` flag through to the package as an
+  argument.
+- The runtime config launches only binaries installed from that reviewed lockfile or
+  checkout — it never runs `npx` or fetches code at agent startup. A remote `url` server
+  with a `"commit"` field does not verify the server's commit; MCP client configs do not
+  enforce that field. Pin and deploy the reviewed commit yourself, as with
+  `internal-search` above.
 - A separate inventory file, checked into the repo and PR-reviewed, is the source of truth
   for "approved." The runtime config is generated from it, not hand-edited per developer —
   this is what closes the shadow-server gap.
