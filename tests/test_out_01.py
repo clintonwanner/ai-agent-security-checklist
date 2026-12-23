@@ -87,6 +87,10 @@ class TestOut01(unittest.TestCase):
             ("data:text/html,<script>alert(1)</script>", "alert(1)"),
             ("attacker.xn--p1ai/x", "xn--p1ai"),
             ("user@attacker.example", "attacker.example"),
+            ("(javascript:alert(1))", "javascript:"),
+            ("[x](javascript:alert(1))", "javascript:"),
+            ("<javascript:alert(1)>", "javascript:"),
+            ("(data:text/html,<script>alert(1)</script>)", "data:text/html"),
         ]
         for payload, marker in cases:
             with self.subTest(payload=payload):
