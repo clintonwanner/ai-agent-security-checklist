@@ -284,6 +284,23 @@ class TestRes01Limits(unittest.TestCase):
                 self.assertEqual(self.executed, [])
                 self.assertEqual(self.agent.calls, 0)
 
+    def test_shared_budgets_start_again_each_day(self):
+        store = self.UsageStore()
+        clock = SimpleNamespace(day="2026-07-01")
+        self.ns["time"] = SimpleNamespace(
+            strftime=lambda *_: clock.day, gmtime=lambda: None, monotonic=lambda: 0.0
+        )
+        self.ns["COST_LIMITS"] = (2.0, 10.0, 100.0, 0.15)
+        self.configure([step(cost=0.1)])
+        self.run_task(FakeTask("t1"), session(), store)
+        self.configure([step(cost=0.1)])
+        with self.assertRaises(self.BudgetExceeded):
+            self.run_task(FakeTask("t2"), session("sess-2", "tenant-2"), store)
+        clock.day = "2026-07-02"
+        self.configure([step(cost=0.1)])
+        self.run_task(FakeTask("t3"), session("sess-3", "tenant-3"), store)
+        self.assertEqual(len(self.executed), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

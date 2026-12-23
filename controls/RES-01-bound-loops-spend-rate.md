@@ -137,7 +137,8 @@ import time
 MAX_STEPS = 25
 MAX_COST_USD = 2.00
 MAX_WRITE_CALLS_PER_MIN = 10
-COST_LIMITS = (MAX_COST_USD, 10.00, 100.00, 1000.00)   # task, session, tenant, global
+# Order: task, session, tenant per day, all tenants per day.
+COST_LIMITS = (MAX_COST_USD, 10.00, 100.00, 1000.00)
 STEP_LIMITS = (MAX_STEPS, 100, 500, 2000)
 WRITE_LIMITS = (MAX_WRITE_CALLS_PER_MIN, 20, 60, 200)
 
@@ -199,8 +200,11 @@ class UsageStore:
             return self._cost.get(key, 0.0)
 
 def _keys(task, session):
+    # Tenant and global budgets run per UTC day. Without a window they would
+    # fill up once and then refuse every later task.
+    day = time.strftime("%Y-%m-%d", time.gmtime())
     return (f"task:{task.id}", f"session:{session.session_id}",
-            f"tenant:{session.tenant_id}", "global")
+            f"tenant:{session.tenant_id}:{day}", f"global:{day}")
 
 def kill_switch_engaged(session) -> bool:
     try:
@@ -295,7 +299,8 @@ What changed, and why each part earns its place:
   per task: opening a new task or session shares the session, tenant, and global counters
   and the same lock covers the check and write. The lock here is process-local for
   readability; production must use one shared transactional store so concurrent workers
-  cannot both pass the check.
+  cannot both pass the check. Tenant and global budgets start again each UTC day; a task
+  that runs past midnight keeps counting against the day it started.
 - **Failures are classified as retryable or not.** A 403 is not a network blip; retrying
   it is pure waste. This single change would have stopped the failure scenario at the
   first retry.
